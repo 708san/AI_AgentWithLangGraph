@@ -326,15 +326,23 @@ def _truncate_text(text: str, limit: int = 500) -> str:
 
 def _format_final_tool_support(support) -> str:
     """Format soft tool signals without presenting them as citations."""
+    tool_roles = {
+        "pubcasefinder": "phenotype/database similarity and published-case retrieval",
+        "gestaltmatcher": "facial-image gestalt similarity",
+        "phenotypesearch": "HPO phenotype similarity",
+        "zeroshot": "patient-level language-model hypothesis generation",
+        "phenobrain": "phenotype-based disease retrieval",
+    }
     tool = getattr(support, "tool", "UnknownTool")
     rank = getattr(support, "rank", "N/A")
     score = getattr(support, "score", None)
     score_text = f",score={score:.3f}" if isinstance(score, (int, float)) else ""
     note = re.sub(r"\s+", " ", str(getattr(support, "note", "") or "")).strip()
-    if len(note) > 240:
-        note = note[:237].rstrip() + "..."
+    if len(note) > 320:
+        note = note[:317].rstrip() + "..."
     note_text = f",note={note}" if note else ""
-    return f"{tool}:rank={rank}{score_text}{note_text}"
+    role = tool_roles.get(str(tool).lower(), "diagnostic candidate retrieval")
+    return f"{tool}:rank={rank}{score_text},role={role}{note_text}"
 
 
 def _final_request_timeout_seconds() -> float:
@@ -647,6 +655,7 @@ def createFinalDiagnosisV2(state: State) -> tuple[DiagnosisOutputV2 | None, str]
 Produce a bilingual final differential diagnosis by integrating patient phenotype fit, the diagnostic-tool signals, Reflection, and validated literature Evidence.
 Rank candidates primarily by the specificity and overall compatibility of the supplied patient findings, validated literature Evidence, Reflection, and clearly labeled model inference; use diagnostic-tool rank, cross-tool consensus, and concise tool notes as soft supporting prioritization signals. A tool returning a candidate is not itself evidence of clinical fit. Prefer candidates with multiple matching findings or one genuinely distinctive match over candidates matching only generic neurodevelopmental findings.
 Treat consensus_count and tool rank as graded signals, not deterministic rules or cutoffs. Do not force a Tool Top-1 candidate to rank first, and do not discard a candidate solely because it came from one tool; assess whether its tool rationale describes a meaningful match to this patient's phenotype.
+Interpret each tool according to its modality: image similarity informs facial gestalt, HPO similarity informs the supplied phenotype list, and case/database retrieval informs syndrome-level similarity. Tool notes are candidate hypotheses, not literature citations, but a concrete tool rationale should be compared with the patient rather than dismissed as rank-only evidence.
 Literature retrieval success or the number of retrieved papers must not determine candidate rank. Missing or weakly retrieved literature is neutral, not evidence against a candidate. A candidate with correctness=true remains eligible for the top five even when literature_status is not_retrieved; exclude or strongly deprioritize it only for a stated clinical incompatibility or decisive, identity-matched contradictory Evidence.
 Every diagnosis must use an existing candidate_id and only existing evidence_ids. Do not introduce disease-specific claims unsupported by the supplied Evidence, patient findings, tool signals, or clearly labeled model inference.
 A candidate may be described as literature-supported only when a validated literature Evidence item supports it. Tool rankings are not citations.
@@ -654,9 +663,10 @@ If no usable literature Evidence was retrieved, say that no candidate-matched li
 Keep the English and Japanese descriptions semantically aligned and use the same evidence_ids.
 Write every `*_en` field in English only and every `*_ja` field in Japanese only. Do not append a translation in the other language. Keep standard disease names, gene symbols, medical terms, and identifiers in their accepted spelling.
 Explain the concrete patient features in relation to the supplied literature claims and identify important uncertainty.
+For each selected diagnosis, distinguish specific phenotype matches, generic matches, explicit contradictions, and unreported features. Select the five candidates by comparing the whole differential; do not let a polished literature explanation or a single distinctive symptom automatically dominate a candidate with broader patient-specific support.
 Write a substantive multi-sentence explanation for each diagnosis. Connect patient findings to the supplied Evidence and tool signals, and use general medical knowledge only as clearly labeled model inference; explain the clinical interpretation and remaining uncertainty. Do not return only a conclusion such as "supported" or "not supported".
 For every literature-grounded statement, place an inline marker immediately after that specific statement using [[EVIDENCE:EVD-...]]. The cited Evidence claim must directly support the whole statement; a paper merely being about the disease is not enough. Do not cite tool-derived phenotype profiles as if they came from literature. Do not place a marker at the end of an unrelated paragraph. Use only supplied evidence_id values and pair the same markers with semantically equivalent English and Japanese statements. Do not use numeric [1] markers; the serializer will convert internal markers to reference numbers.
-Do not invent absent findings or treat an unreported feature as absent.
+Do not invent absent findings or treat an unreported feature as absent. Use an absent HPO only when it is explicitly supplied as absent. A missing hallmark lowers certainty at most; it is not a contradiction by itself.
 Do not present a mechanism, inheritance pattern, or phenotype from general model knowledge as a literature-supported fact unless it is present in the supplied Evidence. If such knowledge informs the ranking, put it only in the clearly labeled model_inference fields.
 Populate literature_basis_en/ja with a concise summary of the supplied literature Evidence only.
 Populate tool_considerations_en/ja with the relevant diagnostic-tool signals only; tool signals are not citations.

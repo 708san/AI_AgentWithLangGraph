@@ -127,6 +127,15 @@ def _ranking_value(ranking, key: str, default=None):
     return getattr(ranking, key, default)
 
 
+_TOOL_ROLES = {
+    "pubcasefinder": "phenotype/database similarity and published-case retrieval",
+    "gestaltmatcher": "facial-image gestalt similarity",
+    "phenotypesearch": "HPO phenotype similarity",
+    "zeroshot": "patient-level language-model hypothesis generation",
+    "phenobrain": "phenotype-based disease retrieval",
+}
+
+
 def _format_tool_context(candidate) -> str:
     """Format tool provenance and short tool notes for model evaluation.
 
@@ -142,10 +151,11 @@ def _format_tool_context(candidate) -> str:
         score = _ranking_value(ranking, "score")
         score_text = f", score={score:.3f}" if isinstance(score, (int, float)) else ""
         note = re.sub(r"\s+", " ", str(_ranking_value(ranking, "note", "") or "")).strip()
-        if len(note) > 240:
-            note = note[:237].rstrip() + "..."
+        if len(note) > 320:
+            note = note[:317].rstrip() + "..."
+        role = _TOOL_ROLES.get(str(tool).lower(), "diagnostic candidate retrieval")
         note_text = f", tool_note={note}" if note else ""
-        parts.append(f"{tool}:rank={rank}{score_text}{note_text}")
+        parts.append(f"{tool}:rank={rank}{score_text},role={role}{note_text}")
     return "; ".join(parts) or "none"
 
 
@@ -488,9 +498,10 @@ def create_reflection_v2(state: State) -> tuple[ReflectionOutputV2, str]:
 Judge whether each candidate should remain plausible in the differential, not whether it is confirmed.
 `correctness` is a binary retain-in-the-differential decision, not a literature-retrieval flag and not a claim of confirmed diagnosis. Set it true only when the patient has a meaningful, candidate-specific phenotype match (one distinctive match or multiple matching findings) and no decisive contradiction. Set it false when the profile shows only generic overlap, a clear phenotype mismatch, a decisive contradiction, or tool ranking is the only positive signal. A candidate returned by a diagnostic tool is a hypothesis to assess, not proof of fit. Do not mark every candidate true by default; compare candidates against the same patient findings and distinguish strong, specific matches from broad neurodevelopmental overlap.
 Missing or weakly retrieved literature is uncertainty, never evidence against a candidate by itself. Do not set correctness=false solely because no source or Evidence was retrieved; use the supplied patient findings, supplied Evidence, diagnostic-tool signals, and general medical knowledge as clearly labeled model inference. No local disease-phenotype table is supplied; do not assume one was supplied.
-An explicitly absent finding may count against a candidate only when it is supplied in the absent-phenotype section; unreported findings are unknown.
+An explicitly absent finding may count against a candidate only when it is supplied in the absent-phenotype section; unreported findings are unknown. Do not convert a disease name or an unreported hallmark into a negative finding.
 Tool rankings and consensus are auxiliary candidate-evaluation information, not literature citations. A tool note is a hypothesis or retrieval summary supplied by that tool, not a validated disease phenotype table; use it to identify candidate-specific features to compare with the patient, not as proof.
 Use consensus_count and rank as soft signals that can raise or lower confidence, but never as a threshold or automatic correctness decision. A single highly ranked candidate may be retained when its tool rationale contains a meaningful patient-specific match; multiple weak or generic tool hits do not by themselves justify retention.
+Interpret each tool according to its modality: image similarity informs facial gestalt, HPO similarity informs the supplied phenotype list, and case/database retrieval informs syndrome-level similarity. Do not penalize a candidate merely because its strongest support comes from one tool.
 For every supplied candidate return ReflectionFormatV2 with English and Japanese fields.
 Write every `*_en` field in English only and every `*_ja` field in Japanese only. Do not append a translation in the other language. Keep standard disease names, gene symbols, medical terms, and identifiers in their accepted spelling.
 Keep the output concise: patient_summary_en/ja should be one sentence; diagnosis_analysis_en/ja should be at most three sentences; each provenance field should be one concise sentence. Do not repeat the full patient feature list, Evidence excerpts, or the same claim in multiple fields.
@@ -500,6 +511,7 @@ Use only supplied candidate_id and evidence_id values. Keep evidence_ids identic
 Literature status must be supported only when a literature Evidence item supports the candidate. For each EvidenceAssessment, `supports_patient=yes` only when the claim describes a phenotype actually present in the patient; a disease-identity statement, mechanism, or a different/unique finding is not a patient match. Use `no` for a clear mismatch and `unknown` when the claim does not permit comparison.
 An Evidence claim that only says its source or excerpt is unrelated to the candidate is not a clinical contradiction. Do not set `correctness=false` or `literature_status=contradictory` for source-relevance failures.
 Explain in prose how the patient features relate to the disease claims in the Evidence. Do not treat an article about the candidate as support for every patient feature or for the candidate's overall fit. General model knowledge may be used only as clearly labeled model inference, never as a literature fact.
+In the diagnosis analysis, distinguish specific matches, generic matches, explicit contradictions, and unreported features.
 Populate literature_basis_en/ja with only the supplied literature Evidence. Populate tool_considerations_en/ja with diagnostic-tool signals without treating them as citations. Populate model_inference_en/ja with clearly labeled clinical interpretation, which may use general model knowledge but must not be presented as literature fact. Populate uncertainty_en/ja with retrieval limitations, missing data, and unresolved conflicts. Do not put Evidence markers in these provenance fields; Evidence markers belong only in diagnosis_analysis_en/ja.
 Do not create a separate match, impact, or limitation object; state uncertainty in the analysis text.
 Do not use a general medical-knowledge statement as if it came from a cited literature source.
