@@ -219,8 +219,8 @@ Treatment of disease identity and literature evidence:
 * If the retrieved medical literature appears to describe a different disease entity, gene, subtype, or only a loosely related syndrome, treat that as a retrieval or literature mismatch.
 * Insufficient, missing, generic, or partially mismatched literature is not by itself evidence against the proposed diagnosis.
 * If the provided literature does not cover the proposed OMIM/MONDO disease identity, decide retention primarily from the proposed diagnosis description, patient phenotype overlap, and diagnostic tool support.
-* A high-ranked phenotype-based tool candidate should be retained unless there is a decisive clinical contradiction or the candidate's core phenotype is clearly incompatible with the patient.
-* Apply a tool-supported candidate override: if PubCaseFinder, PhenotypeSearch, or GestaltMatcher ranks the proposed candidate highly and the patient has meaningful syndrome-level phenotype overlap, set Correctness=True unless there is a decisive contradiction.
+* A high-ranked phenotype-based tool candidate should receive careful consideration when the tool rationale describes a meaningful patient-specific match, but tool rank is not a retention threshold or automatic decision.
+* Use PubCaseFinder, PhenotypeSearch, and GestaltMatcher rank, score, and cross-tool agreement as soft signals. They may raise or lower confidence, but the final Correctness decision must still depend on the patient's phenotype, explicit contradictions, and the candidate-specific rationale.
 * For newly described, sparsely documented, poorly retrieved, or otherwise literature-poor rare diseases, absence of detailed disease-specific literature should be treated as uncertainty rather than evidence against the disease.
 * Assign Correctness=False because of literature only when the literature provides clear contradictory evidence, confirms a different disease identity, or shows that the candidate's defining phenotype is incompatible with the patient.
 

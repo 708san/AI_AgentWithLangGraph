@@ -412,7 +412,12 @@ class TestEvidenceGroundedFlow(unittest.TestCase):
 
     def test_reflection_prompt_defines_retention_separately_from_retrieval(self):
         candidate = self.candidate.model_copy(update={
-            "tool_supports": [CandidateSupport(tool="GestaltMatcher", rank=1, score=0.91)],
+            "tool_supports": [CandidateSupport(
+                tool="GestaltMatcher",
+                rank=1,
+                score=0.91,
+                note="Facial gestalt resembles the reported syndrome.",
+            )],
             "phenotype_labels": ["LocalOnlyDiseasePhenotype"],
         })
         llm = Mock()
@@ -430,6 +435,8 @@ class TestEvidenceGroundedFlow(unittest.TestCase):
         self.assertIn("Do not mark every candidate true by default", prompt)
         self.assertIn("A candidate returned by a diagnostic tool is a hypothesis", prompt)
         self.assertIn("GestaltMatcher:rank=1", prompt)
+        self.assertIn("Facial gestalt resembles the reported syndrome", prompt)
+        self.assertIn("soft signals", prompt)
         self.assertIn("PATIENT_ABSENT_FEATURES: Seizures", prompt)
         self.assertIn("Keep the output concise", prompt)
         self.assertIn("complete Evidence ledger is preserved outside Reflection", prompt)
@@ -1056,7 +1063,12 @@ class TestEvidenceGroundedFlow(unittest.TestCase):
 
     def test_final_prompt_uses_patient_and_tool_support_not_literature_volume_for_rank(self):
         candidate = self.candidate.model_copy(update={
-            "tool_supports": [CandidateSupport(tool="GestaltMatcher", rank=1, score=0.91)],
+            "tool_supports": [CandidateSupport(
+                tool="GestaltMatcher",
+                rank=1,
+                score=0.91,
+                note="Facial gestalt resembles the reported syndrome.",
+            )],
             "phenotype_labels": ["LocalOnlyDiseasePhenotype"],
         })
         tentative = DiagnosisOutputV2(ans=[DiagnosisFormatV2(
@@ -1106,6 +1118,7 @@ class TestEvidenceGroundedFlow(unittest.TestCase):
         self.assertIn("Literature retrieval success or the number of retrieved papers must not determine candidate rank", prompt)
         self.assertIn("correctness=true remains eligible", prompt)
         self.assertIn("GestaltMatcher:rank=1", prompt)
+        self.assertIn("Facial gestalt resembles the reported syndrome", prompt)
         self.assertIn("Hypotonia", prompt)
         self.assertNotIn("LocalOnlyDiseasePhenotype", prompt)
         self.assertNotIn("candidate_phenotypes=", prompt)

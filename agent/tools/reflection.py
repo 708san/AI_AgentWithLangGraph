@@ -127,6 +127,28 @@ def _ranking_value(ranking, key: str, default=None):
     return getattr(ranking, key, default)
 
 
+def _format_tool_context(candidate) -> str:
+    """Format tool provenance and short tool notes for model evaluation.
+
+    Tool notes are hypotheses produced by the upstream tool, not validated
+    literature or an authoritative disease phenotype table. They are included
+    so Reflection can judge whether a high-ranked result has a patient-specific
+    rationale instead of seeing only a rank number.
+    """
+    parts = []
+    for ranking in _candidate_tool_rankings(candidate):
+        tool = _ranking_value(ranking, "tool", "UnknownTool")
+        rank = _ranking_value(ranking, "rank", "N/A")
+        score = _ranking_value(ranking, "score")
+        score_text = f", score={score:.3f}" if isinstance(score, (int, float)) else ""
+        note = re.sub(r"\s+", " ", str(_ranking_value(ranking, "note", "") or "")).strip()
+        if len(note) > 240:
+            note = note[:237].rstrip() + "..."
+        note_text = f", tool_note={note}" if note else ""
+        parts.append(f"{tool}:rank={rank}{score_text}{note_text}")
+    return "; ".join(parts) or "none"
+
+
 def _compact_reflection_prompt_text(value: str, limit: int = 600) -> str:
     """Bound repeated source excerpts in the Reflection prompt.
 
@@ -208,75 +230,6 @@ def _has_strong_tool_support(state: State, diagnosis_to_judge) -> bool:
     return isinstance(tentative_rank, int) and tentative_rank <= 1
 
 
-def _looks_like_literature_gap_false(text: str) -> bool:
-    lowered = text.lower()
-    markers = [
-        "literature mismatch",
-        "retrieval mismatch",
-        "disease-identity mismatch",
-        "literature/disease-identity mismatch",
-        "provided medical literature does not",
-        "medical literature does not",
-        "does not describe",
-        "does not actually describe",
-        "not describe",
-        "insufficient literature",
-        "lack of disease-specific",
-        "lacks disease-specific",
-        "no disease-specific",
-        "disease-specific literature",
-        "different disease entities",
-        "different neurodevelopmental disorders",
-    ]
-    return any(marker in lowered for marker in markers)
-
-
-def _has_decisive_contradiction(text: str) -> bool:
-    lowered = text.lower()
-    negated_markers = [
-        "no decisive contradiction",
-        "no explicit contradiction",
-        "not a decisive contradiction",
-        "without decisive contradiction",
-    ]
-    if any(marker in lowered for marker in negated_markers):
-        return False
-
-    markers = [
-        "decisive contradiction",
-        "clearly incompatible",
-        "directly contradict",
-        "explicitly absent findings directly contradict",
-        "defining phenotype is largely incompatible",
-        "core phenotype is clearly incompatible",
-    ]
-    return any(marker in lowered for marker in markers)
-
-
-def _apply_tool_supported_reflection_override(result: ReflectionFormat, state: State, diagnosis_to_judge) -> ReflectionFormat:
-    if getattr(result, "Correctness", None) is not False:
-        return result
-
-    analysis = str(getattr(result, "DiagnosisAnalysis", "") or "")
-    if not _looks_like_literature_gap_false(analysis):
-        return result
-    if not _has_strong_tool_support(state, diagnosis_to_judge):
-        return result
-    if _has_decisive_contradiction(analysis):
-        return result
-
-    result.Correctness = True
-    result.DiagnosisAnalysis = (
-        analysis.rstrip()
-        + "\n\n[Tool-supported override] Correctness was changed from False to True because "
-        "the negative judgement was driven mainly by insufficient or mismatched literature, "
-        "while this candidate has strong phenotype-based diagnostic tool support and no decisive "
-        "clinical contradiction was identified."
-    )
-    print(f"[Reflection] Tool-supported override applied for {getattr(diagnosis_to_judge, 'disease_name', '')}.")
-    return result
-
-
 def create_reflection(state: State, diagnosis_to_judge):
     prompt_template = prompt_dict["reflection_prompt"]
     
@@ -351,11 +304,6 @@ def create_reflection(state: State, diagnosis_to_judge):
                 for reference in reflection_result.references
                 if is_pubmed_reference(reference)
             ]
-            reflection_result = _apply_tool_supported_reflection_override(
-                reflection_result,
-                state,
-                diagnosis_to_judge,
-            )
             return reflection_result, prompt
             
         except LengthFinishReasonError as e:
@@ -533,7 +481,7 @@ def create_reflection_v2(state: State) -> tuple[ReflectionOutputV2, str]:
         f"{candidate.candidate_id}: {candidate.disease_name}; "
         f"OMIM={candidate.OMIM_id or 'unknown'}; "
         f"consensus_count={candidate.consensus_count}; best_rank={candidate.best_rank}; "
-        f"tools={', '.join(f'{support.tool}:rank={support.rank},score={support.score}' for support in candidate.tool_supports) or 'none'}"
+        f"tool_context={_format_tool_context(candidate)}"
         for candidate in candidates
     )
     prompt = f"""You are reviewing a rare-disease differential diagnosis.
@@ -541,7 +489,8 @@ Judge whether each candidate should remain plausible in the differential, not wh
 `correctness` is a binary retain-in-the-differential decision, not a literature-retrieval flag and not a claim of confirmed diagnosis. Set it true only when the patient has a meaningful, candidate-specific phenotype match (one distinctive match or multiple matching findings) and no decisive contradiction. Set it false when the profile shows only generic overlap, a clear phenotype mismatch, a decisive contradiction, or tool ranking is the only positive signal. A candidate returned by a diagnostic tool is a hypothesis to assess, not proof of fit. Do not mark every candidate true by default; compare candidates against the same patient findings and distinguish strong, specific matches from broad neurodevelopmental overlap.
 Missing or weakly retrieved literature is uncertainty, never evidence against a candidate by itself. Do not set correctness=false solely because no source or Evidence was retrieved; use the supplied patient findings, supplied Evidence, diagnostic-tool signals, and general medical knowledge as clearly labeled model inference. No local disease-phenotype table is supplied; do not assume one was supplied.
 An explicitly absent finding may count against a candidate only when it is supplied in the absent-phenotype section; unreported findings are unknown.
-Tool rankings and consensus are auxiliary candidate-evaluation information, not literature citations.
+Tool rankings and consensus are auxiliary candidate-evaluation information, not literature citations. A tool note is a hypothesis or retrieval summary supplied by that tool, not a validated disease phenotype table; use it to identify candidate-specific features to compare with the patient, not as proof.
+Use consensus_count and rank as soft signals that can raise or lower confidence, but never as a threshold or automatic correctness decision. A single highly ranked candidate may be retained when its tool rationale contains a meaningful patient-specific match; multiple weak or generic tool hits do not by themselves justify retention.
 For every supplied candidate return ReflectionFormatV2 with English and Japanese fields.
 Write every `*_en` field in English only and every `*_ja` field in Japanese only. Do not append a translation in the other language. Keep standard disease names, gene symbols, medical terms, and identifiers in their accepted spelling.
 Keep the output concise: patient_summary_en/ja should be one sentence; diagnosis_analysis_en/ja should be at most three sentences; each provenance field should be one concise sentence. Do not repeat the full patient feature list, Evidence excerpts, or the same claim in multiple fields.

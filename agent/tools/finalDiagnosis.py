@@ -324,6 +324,19 @@ def _truncate_text(text: str, limit: int = 500) -> str:
     return text[:limit].rstrip() + "..."
 
 
+def _format_final_tool_support(support) -> str:
+    """Format soft tool signals without presenting them as citations."""
+    tool = getattr(support, "tool", "UnknownTool")
+    rank = getattr(support, "rank", "N/A")
+    score = getattr(support, "score", None)
+    score_text = f",score={score:.3f}" if isinstance(score, (int, float)) else ""
+    note = re.sub(r"\s+", " ", str(getattr(support, "note", "") or "")).strip()
+    if len(note) > 240:
+        note = note[:237].rstrip() + "..."
+    note_text = f",note={note}" if note else ""
+    return f"{tool}:rank={rank}{score_text}{note_text}"
+
+
 def _final_request_timeout_seconds() -> float:
     return float(os.getenv("FINAL_DIAGNOSIS_REQUEST_TIMEOUT_SECONDS", "240"))
 
@@ -627,12 +640,13 @@ def createFinalDiagnosisV2(state: State) -> tuple[DiagnosisOutputV2 | None, str]
     tool_support_text = "\n".join(
         f"{item.candidate_id} | consensus_count={getattr(candidates_by_id.get(item.candidate_id), 'consensus_count', 0)} | "
         f"best_tool_rank={getattr(candidates_by_id.get(item.candidate_id), 'best_rank', 'unknown')} | "
-        f"tools={', '.join(f'{support.tool}:rank={support.rank},score={support.score}' for support in getattr(candidates_by_id.get(item.candidate_id), 'tool_supports', [])) or 'none'}"
+        f"tools={'; '.join(_format_final_tool_support(support) for support in getattr(candidates_by_id.get(item.candidate_id), 'tool_supports', [])) or 'none'}"
         for item in tentative_items
     )
     prompt = f"""You are the final clinical-genetics reviewer.
 Produce a bilingual final differential diagnosis by integrating patient phenotype fit, the diagnostic-tool signals, Reflection, and validated literature Evidence.
-Rank candidates primarily by the specificity and overall compatibility of the supplied patient findings, validated literature Evidence, Reflection, and clearly labeled model inference; use diagnostic-tool rank and cross-tool consensus as supporting prioritization signals. A tool returning a candidate is not itself evidence of clinical fit. Prefer candidates with multiple matching findings or one genuinely distinctive match over candidates matching only generic neurodevelopmental findings.
+Rank candidates primarily by the specificity and overall compatibility of the supplied patient findings, validated literature Evidence, Reflection, and clearly labeled model inference; use diagnostic-tool rank, cross-tool consensus, and concise tool notes as soft supporting prioritization signals. A tool returning a candidate is not itself evidence of clinical fit. Prefer candidates with multiple matching findings or one genuinely distinctive match over candidates matching only generic neurodevelopmental findings.
+Treat consensus_count and tool rank as graded signals, not deterministic rules or cutoffs. Do not force a Tool Top-1 candidate to rank first, and do not discard a candidate solely because it came from one tool; assess whether its tool rationale describes a meaningful match to this patient's phenotype.
 Literature retrieval success or the number of retrieved papers must not determine candidate rank. Missing or weakly retrieved literature is neutral, not evidence against a candidate. A candidate with correctness=true remains eligible for the top five even when literature_status is not_retrieved; exclude or strongly deprioritize it only for a stated clinical incompatibility or decisive, identity-matched contradictory Evidence.
 Every diagnosis must use an existing candidate_id and only existing evidence_ids. Do not introduce disease-specific claims unsupported by the supplied Evidence, patient findings, tool signals, or clearly labeled model inference.
 A candidate may be described as literature-supported only when a validated literature Evidence item supports it. Tool rankings are not citations.
