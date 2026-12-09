@@ -128,11 +128,15 @@ def _load_cases(metadata_path: Path, run_dir: Path) -> list[dict[str, Any]]:
                 continue
             response_path = run_dir / f"patient_{patient_id}" / "results" / "public_response.json"
             payload = None
-            if response_path.is_file():
-                try:
-                    payload = _read_json(response_path)
-                except (OSError, json.JSONDecodeError, ValueError):
-                    payload = None
+            if not response_path.is_file():
+                # Targeted runs intentionally contain only a subset of the
+                # benchmark. Missing response folders must not be counted in
+                # the denominator for that run.
+                continue
+            try:
+                payload = _read_json(response_path)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
             cases.append({
                 "patient_id": patient_id,
                 "sex": row.get("gender", ""),
@@ -351,6 +355,18 @@ def main() -> int:
             "top5_total": sum((match is not None and match <= 5) or (match is None and close is not None and close <= 5) for match, close in zip(match_ranks, close_ranks)),
             "no_exact_match": sum(response and match is None for response, match in zip(response_available, match_ranks)),
             "no_response": sum(not response for response in response_available),
+            "recall_exact": {
+                str(k): sum(isinstance(rank, int) and rank <= k for rank in match_ranks)
+                for k in range(1, 6)
+            },
+            "recall_exact_plus_close": {
+                str(k): sum(
+                    (match is not None and match <= k)
+                    or (match is None and close is not None and close <= k)
+                    for match, close in zip(match_ranks, close_ranks)
+                )
+                for k in range(1, 6)
+            },
         })
     _write_csv(output_dir / "tool_metrics.csv", metrics, list(metrics[0]))
     summary = {

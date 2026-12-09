@@ -185,8 +185,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reasoning-effort",
         choices=("none", "low", "medium", "high", "xhigh"),
-        default="medium",
-        help="Reasoning effort for GPT-5 models. Defaults to medium.",
+        default="none",
+        help="Reasoning effort for GPT-5 models. Defaults to none.",
     )
     parser.add_argument(
         "--zero-shot-reasoning-effort",
@@ -231,6 +231,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=3,
         help="Maximum concurrent candidate Evidence extractions. Defaults to 3.",
+    )
+    parser.add_argument(
+        "--reflection-max-workers",
+        type=_positive_int,
+        default=2,
+        help="Maximum concurrent per-candidate Reflection calls. Defaults to 2.",
     )
     return parser
 
@@ -279,6 +285,7 @@ def main() -> int:
         # from the environment when the literature/evidence modules load.
         os.environ["PUBMED_MAX_WORKERS"] = str(args.pubmed_max_workers)
         os.environ["EVIDENCE_MAX_WORKERS"] = str(args.evidence_max_workers)
+        os.environ["REFLECTION_MAX_WORKERS"] = str(args.reflection_max_workers)
 
         # Import after the artifact path is ready so node save_result decorators
         # use this run's isolated result directory.
@@ -336,6 +343,7 @@ def main() -> int:
             "worker_config": {
                 "pubmed_max_workers": args.pubmed_max_workers,
                 "evidence_max_workers": args.evidence_max_workers,
+                "reflection_max_workers": args.reflection_max_workers,
             },
             "model_config": {
                 "model": args.model,

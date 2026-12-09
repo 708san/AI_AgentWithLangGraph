@@ -1,4 +1,6 @@
 import os
+import warnings
+from contextlib import contextmanager
 
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_openai import AzureChatOpenAI
@@ -13,6 +15,47 @@ CONTENT_FILTER_MARKERS = [
 ]
 
 DEFAULT_MAX_COMPLETION_TOKENS = 40_000
+
+
+def extract_text_content(value: Any) -> str:
+    """Extract text from chat-completions and Responses API content shapes.
+
+    Older chat-completions integrations expose ``message.content`` as a
+    string.  The Responses API may expose it as a list of typed blocks, and
+    some adapters nest those blocks under ``content`` or ``text``.  Keep the
+    conversion at the LLM boundary so callers do not depend on one provider's
+    response shape.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(
+            part for item in value
+            if (part := extract_text_content(item))
+        )
+    if isinstance(value, dict):
+        for key in ("text", "content", "output_text"):
+            if key in value:
+                return extract_text_content(value[key])
+        return ""
+    for attr in ("content", "output_text"):
+        if hasattr(value, attr):
+            return extract_text_content(getattr(value, attr))
+    return str(value)
+
+
+@contextmanager
+def suppress_known_responses_serializer_warnings():
+    """Suppress the known Responses API parsed-field serializer warning."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Pydantic serializer warnings:.*",
+            category=UserWarning,
+        )
+        yield
 
 
 def is_content_filter_error(error: Exception) -> bool:
@@ -128,7 +171,8 @@ class AzureOpenAIWrapper:
         """content filter に引っ掛かった場合だけ、同じ呼び出しを指定回数再試行する。"""
         for attempt in range(retry_count + 1):
             try:
-                return runnable.invoke(input_data)
+                with suppress_known_responses_serializer_warnings():
+                    return runnable.invoke(input_data)
             except Exception as e:
                 if not is_content_filter_error(e) or attempt >= retry_count:
                     raise

@@ -22,6 +22,7 @@ class PhenoBrainResult(TypedDict, total=False):
 class HistoryItem(TypedDict):
     role: str  # "user" or "agent" or "tool"
     content: str
+    raw_content: str
 
 class ToolRankingItem(TypedDict, total=False):
     tool: str
@@ -198,6 +199,11 @@ class ReflectionFormatV2(BaseModel):
     literature_status: Literal[
         "supported", "insufficient", "contradictory", "not_retrieved"
     ]
+    retention_decision: Literal["retain", "uncertain", "deprioritize", "exclude"] = "uncertain"
+    phenotype_fit: Literal["strong", "moderate", "weak", "contradictory", "unknown"] = "unknown"
+    contradiction_status: Literal["none", "explicit", "identity_mismatch", "unreported_only", "unknown"] = "unknown"
+    literature_assessment: Literal["supportive", "limited", "mismatched", "contradictory", "unavailable"] = "unavailable"
+    decision_basis: str = ""
 
 
 class ReflectionOutputV2(BaseModel):
@@ -245,10 +251,12 @@ class State(TypedDict):
     GestaltMatcher: List['GestaltMatcherFormat']
     phenotypeSearchResult: Optional[List['PhenotypeSearchFormat']]
     mergedDiseaseCandidates: List[Union[MergedDiseaseCandidate, MergedDiseaseCandidateV2]]
+    legacyTentativeCandidates: List[MergedDiseaseCandidate]
     webresources: List['webresource']
     # evidence are stored in memory
     memory: List['InformationItem']
     sources: List[SourceRecord]
+    retrieval_diagnostics: List[dict[str, Any]]
     evidence: List[EvidenceItem]
     validation_status: Literal["not_run", "passed", "failed", "partial"]
     validation_errors: List[str]
@@ -261,6 +269,9 @@ class State(TypedDict):
     tentativeValidation: Optional[dict[str, Any]]
     tentativeDiagnosis: Optional[Union['DiagnosisOutput', DiagnosisOutputV2]]
     reflection: Optional[Union['ReflectionOutput', ReflectionOutputV2]]
+    # Internal alignment from concurrent 1120 Reflection responses to the
+    # original Tentative indices. Used only by post-Final v2 packaging.
+    reflection_input_indices: List[int]
     finalDiagnosis: Optional[Union['DiagnosisOutput', DiagnosisOutputV2]]
     onset: Optional[str]
     sex: Optional[str]
@@ -313,9 +324,24 @@ class DiagnosisFormat(BaseModel):
         description="References cited by this diagnosis description. Each item should include the source and URL when available.",
     )
 
+
+class FinalCandidateComparison(BaseModel):
+    """Auditable cross-candidate decision recorded by Final."""
+
+    candidate_id: Optional[str] = None
+    disease_name: str
+    decision: Literal["selected", "uncertain", "deprioritized", "excluded"]
+    final_rank: Optional[int] = None
+    reflection_correctness: Optional[bool] = None
+    reason: str = Field(..., description="Patient-specific reason for the final disposition.")
+
 class DiagnosisOutput(BaseModel):
     ans: list['DiagnosisFormat']
     reference: Optional[str] = Field(None, description="A numbered list of all sources cited in the 'description' field. Each entry must include the source type, a summary of its content, and a URL if available.")
+    candidate_comparisons: List['FinalCandidateComparison'] = Field(
+        default_factory=list,
+        description="Internal audit of how every Final candidate was selected, retained, deprioritized, or excluded.",
+    )
 
 # --- Pydantic Models for Self-Reflection Output ---
 class ReflectionFormat(BaseModel):
@@ -326,6 +352,26 @@ class ReflectionFormat(BaseModel):
     references: List[str] = Field(
         ...,
         description="A numbered list of direct quotes extracted from the provided medical literature that support the analysis. Include the source name and URL when available. Example: [\"[PubMed] (https://pubmed.ncbi.nlm.nih.gov/12345678/): 'Neutropenia is a frequent finding.'\"]"
+    )
+    retention_decision: Literal["retain", "uncertain", "deprioritize", "exclude"] = Field(
+        ...,
+        description="Candidate-level retention decision; this is not molecular confirmation.",
+    )
+    phenotype_fit: Literal["strong", "moderate", "weak", "contradictory", "unknown"] = Field(
+        ...,
+        description="How specifically the supplied patient phenotype fits this candidate.",
+    )
+    contradiction_status: Literal["none", "explicit", "identity_mismatch", "unreported_only", "unknown"] = Field(
+        ...,
+        description="Whether there is an explicit patient-level contradiction.",
+    )
+    literature_assessment: Literal["supportive", "limited", "mismatched", "contradictory", "unavailable"] = Field(
+        ...,
+        description="Candidate-specific external-information assessment.",
+    )
+    decision_basis: str = Field(
+        ...,
+        description="One concise explanation of the retention decision, separate from the longer analysis.",
     )
 
 class ReflectionOutput(BaseModel):
@@ -344,11 +390,24 @@ class GestaltMatcherFormat(BaseModel):
     
 
 #---TypedDict ---
-class InformationItem(TypedDict):
+class InformationItem(TypedDict, total=False):
     title: str
     url: str
     content: str
     disease_name: str
+    candidate_ids: List[str]
+    OMIM_id: Optional[str]
+    source_id: str
+    source_type: str
+    provider: str
+    retrieval_status: str
+    content_type: str
+    search_query: str
+    include_in_llm: bool
+    attempted: bool
+    search_result_count: int
+    failure_reason: str
+    candidate_chapters: List[dict]
 
 class webresource(TypedDict):
     title: str

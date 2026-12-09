@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
+from ..llm.llm_wrapper import suppress_known_responses_serializer_warnings
 
 
 _JAPANESE_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
@@ -136,7 +137,8 @@ FIELDS TO REPAIR:
             structured = llm.with_structured_output(LanguageRepairOutput)
         else:
             raise TypeError("LLM does not support structured output")
-        result = structured.invoke([HumanMessage(content=prompt)])
+        with suppress_known_responses_serializer_warnings():
+            result = structured.invoke([HumanMessage(content=prompt)])
     except Exception as exc:
         print(f"[LanguageCheck] Repair call failed; original text retained: {exc}")
         return items

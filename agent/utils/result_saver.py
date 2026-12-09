@@ -7,6 +7,7 @@ from pydantic import BaseModel
 import copy
 from typing import Any
 from datetime import datetime, timezone
+from hashlib import sha256
 from agent.utils.response_serializer import (
     serialize_external_compatibility,
     serialize_node_result,
@@ -32,6 +33,43 @@ def _safe_path_component(value: Any) -> str:
     """Return a filesystem-safe component for per-node audit artifacts."""
     component = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "unknown"))
     return component.strip("._") or "unknown"
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    """Read a boolean persistence switch without changing normal defaults."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _prompt_manifest_record(node_name: str, result_data: Any) -> dict[str, Any] | None:
+    """Return compact prompt metadata without storing prompt text by default."""
+    prompt = result_data.get("prompt") if isinstance(result_data, dict) else None
+    if not isinstance(prompt, str) or not prompt:
+        return None
+    record = {
+        "node": node_name,
+        "sha256": sha256(prompt.encode("utf-8")).hexdigest(),
+        "chars": len(prompt),
+        "stored": _env_flag("AGENT_SAVE_PROMPT_TEXT", False),
+    }
+    if record["stored"]:
+        record["text"] = prompt
+    return record
+
+
+def _update_prompt_manifest(result_dir: str, record: dict[str, Any]) -> None:
+    path = os.path.join(result_dir, "prompt_manifest.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        payload = {"schema_version": 1, "prompts": []}
+    prompts = [item for item in payload.get("prompts", []) if item.get("node") != record["node"]]
+    prompts.append(record)
+    payload["prompts"] = prompts
+    _write_json(path, payload)
 
 
 def _record_node_status(
@@ -171,8 +209,9 @@ def _write_phase_artifacts(
     node_name: str,
     node_snapshot: dict[str, Any],
     phase_results: dict[str, Any],
+    write_phase_results: bool = True,
 ) -> None:
-    """Write atomic per-node and cumulative phase artifacts."""
+    """Write atomic per-node artifacts and optionally cumulative phase state."""
     patient_component = _safe_path_component(patient_id)
     node_component = _safe_path_component(node_name)
     per_node_dir = os.path.join(node_result_dir, patient_component)
@@ -181,7 +220,8 @@ def _write_phase_artifacts(
         os.path.join(per_node_dir, f"{node_component}.json"),
         node_snapshot,
     )
-    _write_json(os.path.join(result_dir, "phase_results.json"), phase_results)
+    if write_phase_results:
+        _write_json(os.path.join(result_dir, "phase_results.json"), phase_results)
 
 def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) -> None:
     """Persist node output and refresh accumulated, externally consumable JSONs."""
@@ -191,6 +231,9 @@ def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) ->
         patient_id = state.get("patient_id", "unknown")
         res_dir = os.environ.get("AGENT_RESULT_DIR", "res")
         node_result_dir = os.environ.get("AGENT_NODE_RESULT_DIR", res_dir)
+        save_cumulative_state = _env_flag("AGENT_SAVE_CUMULATIVE_STATE")
+        save_phase_results = _env_flag("AGENT_SAVE_PHASE_RESULTS")
+        save_node_snapshots = _env_flag("AGENT_SAVE_NODE_SNAPSHOTS")
         os.makedirs(res_dir, exist_ok=True)
         os.makedirs(node_result_dir, exist_ok=True)
         out_path = os.path.join(
@@ -198,14 +241,20 @@ def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) ->
             f"{_safe_path_component(patient_id)}.json",
         )
 
-        if not os.path.exists(out_path):
+        # The cumulative state is useful for debugging but can be several MB
+        # per case and is redundant with the per-node snapshots and canonical
+        # result artifacts. Use a small lock file when it is disabled so
+        # parallel node writes still serialize their artifact updates.
+        lock_path = out_path if save_cumulative_state else os.path.join(node_result_dir, ".save.lock")
+        if save_cumulative_state and not os.path.exists(out_path):
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump({}, f)
 
-        with open(out_path, "r+", encoding="utf-8") as f:
+        open_mode = "r+" if save_cumulative_state else "a+"
+        with open(lock_path, open_mode, encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             try:
-                content = f.read()
+                content = f.read() if save_cumulative_state else ""
                 if content.strip():
                     try:
                         data_for_saving = json.loads(content)
@@ -224,7 +273,8 @@ def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) ->
                 if not isinstance(node_results, dict):
                     node_results = {}
                     data_for_saving["node_results"] = node_results
-                node_results[node_name] = serialize_node_result(node_name, result_data, state)
+                if save_node_snapshots:
+                    node_results[node_name] = serialize_node_result(node_name, result_data, state)
 
                 # The graph input carries patient data and settings that are
                 # not necessarily returned by any one node. Use it as the
@@ -241,7 +291,7 @@ def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) ->
                     accumulated_state["evidence_mode"] = state["evidence_mode"]
                 public_state = serialize_public_state(accumulated_state)
                 external_outputs = serialize_external_compatibility(accumulated_state)
-                node_snapshot = node_results[node_name]
+                node_snapshot = node_results.get(node_name)
                 phase_results = _build_phase_results(
                     patient_id=patient_id,
                     state=state,
@@ -249,11 +299,12 @@ def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) ->
                     public_state=public_state,
                 )
 
-                serializable_data = _convert_pydantic_objects(data_for_saving)
-                f.seek(0)
-                f.truncate()
-                json.dump(serializable_data, f, ensure_ascii=False, indent=2)
-                f.flush()
+                if save_cumulative_state:
+                    serializable_data = _convert_pydantic_objects(data_for_saving)
+                    f.seek(0)
+                    f.truncate()
+                    json.dump(serializable_data, f, ensure_ascii=False, indent=2)
+                    f.flush()
 
                 # The decorator-driven runner always leaves the established
                 # node-wrapped files and the canonical traceable response in
@@ -265,14 +316,19 @@ def save_node_result(node_name: str, result_data: Any, state: dict[str, Any]) ->
                     else:
                         filename = f"{artifact_name}.json"
                     _write_json(os.path.join(res_dir, filename), artifact)
-                _write_phase_artifacts(
-                    result_dir=res_dir,
-                    node_result_dir=node_result_dir,
-                    patient_id=patient_id,
-                    node_name=node_name,
-                    node_snapshot=node_snapshot,
-                    phase_results=phase_results,
-                )
+                prompt_record = _prompt_manifest_record(node_name, result_data)
+                if prompt_record is not None:
+                    _update_prompt_manifest(res_dir, prompt_record)
+                if save_node_snapshots:
+                    _write_phase_artifacts(
+                        result_dir=res_dir,
+                        node_result_dir=node_result_dir,
+                        patient_id=patient_id,
+                        node_name=node_name,
+                        node_snapshot=node_snapshot,
+                        phase_results=phase_results,
+                        write_phase_results=save_phase_results,
+                    )
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
     except Exception as e:

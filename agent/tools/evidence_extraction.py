@@ -17,6 +17,7 @@ from ..state.state_types import (
     MergedDiseaseCandidateV2,
     SourceRecord,
 )
+from ..llm.llm_wrapper import suppress_known_responses_serializer_warnings
 from .literature_search import matches_candidate_identity
 
 
@@ -296,9 +297,10 @@ def _extract_evidence_for_candidate(
         return []
     try:
         structured = llm.get_structured_llm(EvidenceExtractionOutput)
-        result = structured.invoke(
-            [HumanMessage(content=_candidate_prompt(candidate, selected_chunks, present_hpo, absent_hpo))]
-        )
+        with suppress_known_responses_serializer_warnings():
+            result = structured.invoke(
+                [HumanMessage(content=_candidate_prompt(candidate, selected_chunks, present_hpo, absent_hpo))]
+            )
     except Exception as exc:
         print(f"[Evidence] extraction failed for {candidate.candidate_id}: {exc}")
         return []

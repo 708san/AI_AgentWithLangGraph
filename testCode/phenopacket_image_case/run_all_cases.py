@@ -16,17 +16,20 @@ configuration match the existing ``run_config.json`` and the output contract
 passed. Failed or incomplete cases have prior generated artifacts cleared
 before retrying in the same patient folder. An interrupted batch can be
 started again with the same command; completed patients are skipped. Each
-case also receives ``results/phase_results.json`` and
-``node_results/<patient_id>/<node>.json`` snapshots, refreshed after every
-node, so a Ctrl-C leaves completed phases inspectable.
+case receives individual ``node_results/<patient_id>/<node>.json`` snapshots,
+tool result files, ``external_response.json``, ``node_status.json``, and
+runtime logs. Large cumulative State snapshots are disabled for this batch
+runner to keep the output directory bounded.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -126,9 +129,25 @@ def _row_image_token(row: dict[str, str], occurrence: int) -> str:
     return _safe_case_component(image_id or Path(filename).stem or f"row_{occurrence}")
 
 
+def _row_image_id(row: dict[str, str]) -> str | None:
+    value = (row.get("image_id") or row.get("imageId") or "").strip()
+    return value or None
+
+
+def _entry_identity(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "case_key": entry["case_key"],
+        "patient_id": entry["patient_id"],
+        "image_id": _row_image_id(entry["row"]),
+        "phenopacket_id": row_to_phenopacket(entry["row"]).get("id"),
+        "metadata_occurrence": entry["metadata_occurrence"],
+    }
+
+
 def _case_entries(
     patient_order: list[str],
     rows_by_patient: dict[str, list[dict[str, str]]],
+    case_key_mode: str = "auto",
 ) -> list[dict[str, Any]]:
     """Expand metadata rows into independently runnable image-backed cases."""
     entries: list[dict[str, Any]] = []
@@ -137,7 +156,11 @@ def _case_entries(
         used_keys: set[str] = set()
         for occurrence, row in enumerate(rows):
             image_token = _row_image_token(row, occurrence)
-            if len(rows) == 1:
+            if case_key_mode == "patient-image":
+                case_key = f"patient_{_safe_case_component(patient_id)}__image_{image_token}"
+                if case_key in used_keys:
+                    case_key = f"{case_key}__row_{occurrence}"
+            elif len(rows) == 1:
                 case_key = f"patient_{_safe_case_component(patient_id)}"
             else:
                 case_key = f"patient_{_safe_case_component(patient_id)}__image_{image_token}"
@@ -164,10 +187,13 @@ def _expected_config(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     image_path = find_image(row, str(image_dir))
+    phenopacket_id = row_to_phenopacket(row).get("id")
     return {
-        "runner": "phenopacket_image_case_v2",
+        "runner": f"phenopacket_image_case_{args.evidence_mode}",
         "case_key": case_key,
         "patient_id": str(patient_id),
+        "image_id": _row_image_id(row),
+        "phenopacket_id": phenopacket_id,
         "metadata_source": str(metadata_path),
         "metadata_sha256": _sha256(metadata_path),
         "image_dir": str(image_dir),
@@ -179,11 +205,31 @@ def _expected_config(
         "zero_shot_reasoning_effort": args.zero_shot_reasoning_effort,
         "default_max_completion_tokens": 40000,
         "max_flow_iterations": args.max_flow_iterations,
+        "gene_reviews_enabled": args.gene_reviews_enabled,
+        "gene_reviews_max_results": args.gene_reviews_max_results,
         "use_phenobrain": args.use_phenobrain,
         "use_absent_hpo": args.use_absent_hpo,
         "pubmed_max_workers": args.pubmed_max_workers,
+        "pubmed_search_retmax_per_query": os.getenv("PUBMED_SEARCH_RETMAX_PER_QUERY", "5"),
         "evidence_max_workers": args.evidence_max_workers,
-        "evidence_mode": EVIDENCE_MODE,
+        "reflection_max_workers": args.reflection_max_workers,
+        "literature_primary_provider": os.getenv("LITERATURE_PRIMARY_PROVIDER", "pubmed"),
+        "literature_cache_enabled": os.getenv("LITERATURE_CACHE_ENABLED", "0"),
+        "hpo_web_cache_enabled": os.getenv("HPO_WEB_CACHE_ENABLED", "0"),
+        "pcf_cache_enabled": os.getenv("PCF_CACHE_ENABLED", "0"),
+        "literature_request_retries": os.getenv("LITERATURE_REQUEST_RETRIES", "1"),
+        "literature_fetch_pmc_full_text": os.getenv("LITERATURE_FETCH_PMC_FULL_TEXT", "1"),
+        "pcf_cache_dir": os.getenv("PCF_CACHE_DIR") if os.getenv("PCF_CACHE_ENABLED", "0") == "1" else None,
+        "pcf_cache_only": os.getenv("PCF_CACHE_ONLY", "0") == "1",
+        "gestalt_matcher_cache_dir": getattr(args, "gestalt_matcher_cache_dir", None),
+        "gestalt_matcher_cache_only": bool(getattr(args, "gestalt_matcher_cache_dir", None)),
+        "evidence_mode": args.evidence_mode,
+        "cache_mode": args.cache_mode,
+        "literature_cache_dir": os.getenv("LITERATURE_CACHE_DIR")
+        if os.getenv("LITERATURE_CACHE_ENABLED", "0") == "1" else None,
+        "hpo_web_cache_dir": os.getenv("HPO_WEB_CACHE_DIR")
+        if os.getenv("HPO_WEB_CACHE_ENABLED", "0") == "1" else None,
+        "cache_policy": _cache_policy_metadata(),
     }
 
 
@@ -206,11 +252,18 @@ def _case_is_complete(case_dir: Path, expected_config: dict[str, Any]) -> bool:
     )
 
 
+def _cache_policy_metadata() -> dict[str, Any]:
+    from scripts.experiments.image_case_cache_policy import (
+        cache_policy_metadata,
+    )
+    return cache_policy_metadata()
+
+
 def _case_is_managed(case_dir: Path, patient_id: str) -> bool:
     config = _read_json(case_dir / "run_config.json")
     summary = _read_json(case_dir / "execution_summary.json")
     return bool(
-        (config and config.get("runner") == "phenopacket_image_case_v2"
+        (config and config.get("runner") in {"phenopacket_image_case_legacy", "phenopacket_image_case_v2"}
          and str(config.get("patient_id")) == str(patient_id))
         or (summary and str(summary.get("patient_id")) == str(patient_id))
     )
@@ -287,6 +340,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--image-dir", default=str(DEFAULT_IMAGE_DIR))
     parser.add_argument("--output-root", default=str(DEFAULT_ALL_OUTPUT_ROOT))
     parser.add_argument(
+        "--case-key-mode", choices=("auto", "patient-image"), default="auto",
+        help="Use a separate output folder for every patient_id + image_id pair.",
+    )
+    parser.add_argument(
+        "--pcf-cache-dir", default=None,
+        help="Require a validated PCF cache for every selected input and run cache-only.",
+    )
+    parser.add_argument(
+        "--gestalt-matcher-cache-dir", default=None,
+        help="Require a validated image_id-keyed GM cache for every selected input and run cache-only.",
+    )
+    parser.add_argument(
         "--output-suffix",
         default=None,
         help="Append a safe experiment suffix, e.g. --output-suffix gpt54_p4 "
@@ -294,6 +359,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model", default=DEFAULT_MODEL_NAME)
     parser.add_argument("--zero-shot-model", default=DEFAULT_ZERO_SHOT_MODEL_NAME)
+    parser.add_argument(
+        "--evidence-mode",
+        choices=("legacy", "v2"),
+        default=EVIDENCE_MODE,
+        help="Diagnosis flow to execute; legacy preserves the old diagnosis sequence.",
+    )
     parser.add_argument(
         "--reasoning-effort",
         choices=("none", "low", "medium", "high", "xhigh"),
@@ -305,6 +376,30 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ZERO_SHOT_REASONING_EFFORT,
     )
     parser.add_argument("--max-flow-iterations", type=int, default=0)
+    parser.add_argument(
+        "--cache-mode", choices=("experiment", "pcf-only", "disabled"), default="disabled",
+        help=("Cache policy: experiment enables literature/HPO/PCF, pcf-only enables PCF, "
+              "disabled turns off request-result caches (default). GM cache is selected separately."),
+    )
+    parser.add_argument(
+        "--gene-reviews",
+        dest="gene_reviews_enabled",
+        action="store_true",
+        default=True,
+        help="Retrieve candidate-matched GeneReviews chapters from NCBI Bookshelf (default).",
+    )
+    parser.add_argument(
+        "--no-gene-reviews",
+        dest="gene_reviews_enabled",
+        action="store_false",
+        help="Disable GeneReviews retrieval for this run.",
+    )
+    parser.add_argument(
+        "--gene-reviews-max-results",
+        type=_positive_int,
+        default=1,
+        help="Maximum GeneReviews chapters retained per candidate. Defaults to 1.",
+    )
     parser.add_argument("--use-phenobrain", action="store_true")
     parser.add_argument("--use-absent-hpo", action="store_true")
     parser.add_argument(
@@ -320,10 +415,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum concurrent candidate Evidence extractions per patient. Defaults to 3.",
     )
     parser.add_argument(
+        "--reflection-max-workers",
+        type=_positive_int,
+        default=2,
+        help="Maximum concurrent per-candidate Reflection calls per patient. Defaults to 2.",
+    )
+    parser.add_argument(
         "--max-parallel-cases",
         type=_positive_int,
-        default=4,
-        help="Maximum cases running at the same time. Defaults to 4.",
+        default=10,
+        help="Maximum cases running at the same time. Defaults to 10.",
     )
     parser.add_argument(
         "--patient-id",
@@ -395,6 +496,8 @@ def _run_one_case(
         args.model,
         "--zero-shot-model",
         args.zero_shot_model,
+        "--evidence-mode",
+        args.evidence_mode,
         "--reasoning-effort",
         getattr(args, "reasoning_effort", DEFAULT_REASONING_EFFORT),
         "--zero-shot-reasoning-effort",
@@ -405,11 +508,20 @@ def _run_one_case(
         ),
         "--max-flow-iterations",
         str(args.max_flow_iterations),
+        "--cache-mode",
+        args.cache_mode,
+        "--gene-reviews-max-results",
+        str(args.gene_reviews_max_results),
         "--pubmed-max-workers",
         str(args.pubmed_max_workers),
         "--evidence-max-workers",
         str(args.evidence_max_workers),
+        "--reflection-max-workers",
+        str(args.reflection_max_workers),
     ]
+    command.append("--gene-reviews" if args.gene_reviews_enabled else "--no-gene-reviews")
+    if args.gestalt_matcher_cache_dir:
+        command.extend(["--gestalt-matcher-cache-dir", args.gestalt_matcher_cache_dir])
     if args.use_phenobrain:
         command.append("--use-phenobrain")
     if args.use_absent_hpo:
@@ -481,8 +593,7 @@ def _run_case_entry(
                 flush=True,
             )
             return {
-                "patient_id": patient_id,
-                "case_key": case_key,
+                **_entry_identity(entry),
                 "status": "skipped",
                 "reason": "matching_completed_result_exists",
                 "run_dir": str(case_dir),
@@ -512,8 +623,7 @@ def _run_case_entry(
             flush=True,
         )
         return {
-            "patient_id": patient_id,
-            "case_key": case_key,
+            **_entry_identity(entry),
             "status": status,
             "return_code": return_code,
             "run_dir": str(case_dir),
@@ -545,8 +655,111 @@ def _terminate_active_processes(timeout_seconds: float = 10.0) -> set[str]:
     return set(active)
 
 
+def _validate_pcf_cache(case_entries: list[dict[str, Any]], cache_dir: Path) -> int:
+    if not cache_dir.is_dir():
+        raise FileNotFoundError(f"PCF cache directory not found: {cache_dir}")
+    profiles: set[str] = set()
+    errors: list[str] = []
+    for entry in case_entries:
+        phenopacket = row_to_phenopacket(entry["row"])
+        hpo_ids = sorted({
+            match.group(0)
+            for feature in phenopacket.get("phenotypicFeatures", [])
+            if not feature.get("excluded", False)
+            for match in [re.search(
+                r"HP:\d+", str(feature.get("type", {}).get("id", "")).upper()
+            )]
+            if match
+        })
+        digest = hashlib.sha256(",".join(hpo_ids).encode("utf-8")).hexdigest()
+        profiles.add(digest)
+        path = cache_dir / f"{digest}.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            result = payload.get("result")
+            ranks = [item.get("rank") for item in result] if isinstance(result, list) else []
+            if (payload.get("status") != "ok" or payload.get("hpo_ids") != hpo_ids
+                    or ranks != [1, 2, 3, 4, 5]
+                    or any(not item.get("omim_id") for item in result)):
+                raise ValueError("invalid status, HPO IDs, ranks, or OMIM identifiers")
+        except (OSError, json.JSONDecodeError, ValueError, AttributeError, TypeError) as exc:
+            errors.append(f"{entry['case_key']}: {path} ({exc})")
+    if errors:
+        raise ValueError(
+            f"PCF cache validation failed for {len(errors)} case(s):\n"
+            + "\n".join(errors[:20])
+        )
+    print(
+        f"Validated PCF cache for cases={len(case_entries)} unique_profiles={len(profiles)} "
+        f"cache_dir={cache_dir}", flush=True,
+    )
+    return len(profiles)
+
+
+def _validate_gestalt_matcher_cache(
+    case_entries: list[dict[str, Any]], cache_dir: Path,
+) -> int:
+    if not cache_dir.is_dir():
+        raise FileNotFoundError(f"GestaltMatcher cache directory not found: {cache_dir}")
+    seen: set[str] = set()
+    errors: list[str] = []
+    for entry in case_entries:
+        image_id = _row_image_id(entry["row"])
+        if not image_id:
+            errors.append(f"{entry['case_key']}: metadata has no image_id")
+            continue
+        if image_id in seen:
+            errors.append(f"{entry['case_key']}: duplicate selected image_id={image_id}")
+            continue
+        seen.add(image_id)
+        path = cache_dir / f"{image_id}.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            result = payload.get("result")
+            ranking = result.get("ranking") if isinstance(result, dict) else None
+            if str(payload.get("image_id")) != image_id:
+                raise ValueError("cache image_id does not match metadata")
+            if str(payload.get("patient_id")) != str(entry["patient_id"]):
+                raise ValueError("cache patient_id does not match metadata")
+            cached_row = payload.get("tsv_row")
+            if not isinstance(cached_row, dict):
+                raise ValueError("cache has no source metadata row")
+            for field in ("image_id", "patient_id", "disease_id", "gene", "phenopacket_id"):
+                expected = (entry["row"].get(field) or "").strip()
+                cached = str(cached_row.get(field) or "").strip()
+                if expected and cached != expected:
+                    raise ValueError(f"cache tsv_row.{field} does not match selected metadata")
+            if not isinstance(result, dict) or result.get("status") != "ok":
+                raise ValueError("result status is not ok")
+            if not isinstance(ranking, list) or not ranking:
+                raise ValueError("ranking is empty or malformed")
+            ranks = [item.get("rank") for item in ranking if isinstance(item, dict)]
+            if len(ranks) != len(ranking) or ranks != list(range(1, len(ranking) + 1)):
+                raise ValueError("ranking rows or rank sequence are malformed")
+            if any(not str(item.get("syndrome_name") or "").strip() for item in ranking):
+                raise ValueError("ranking contains an empty syndrome_name")
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+            errors.append(f"{entry['case_key']}: {path} ({exc})")
+    if errors:
+        raise ValueError(
+            f"GestaltMatcher cache validation failed for {len(errors)} case(s):\n"
+            + "\n".join(errors[:20])
+        )
+    print(
+        f"Validated GestaltMatcher cache for cases={len(case_entries)} "
+        f"unique_image_ids={len(seen)} cache_dir={cache_dir}", flush=True,
+    )
+    return len(seen)
+
+
 def main() -> int:
     args = _build_parser().parse_args()
+    from scripts.experiments.image_case_cache_policy import (
+        configure_cache_policy,
+    )
+    configure_cache_policy(args.cache_mode)
+    if args.cache_mode == "disabled" and (args.pcf_cache_dir or args.gestalt_matcher_cache_dir):
+        raise ValueError("Cache directories cannot be supplied with --cache-mode disabled.")
     metadata_path = Path(args.metadata).expanduser().resolve()
     image_dir = Path(args.image_dir).expanduser().resolve()
     output_root = _output_root_with_suffix(
@@ -562,17 +775,42 @@ def main() -> int:
     if args.patient_ids:
         requested = set(str(value) for value in args.patient_ids)
         patient_order = [patient_id for patient_id in patient_order if patient_id in requested]
-    case_entries = _case_entries(patient_order, rows_by_patient)
+    case_entries = _case_entries(patient_order, rows_by_patient, args.case_key_mode)
     if args.limit is not None:
         case_entries = case_entries[: args.limit]
     if not case_entries:
         raise ValueError("No patient IDs matched the requested metadata/filter.")
+    case_keys = [entry["case_key"] for entry in case_entries]
+    if len(case_keys) != len(set(case_keys)):
+        raise ValueError("Metadata rows produced duplicate output case keys.")
+    if args.case_key_mode == "patient-image":
+        missing_image_ids = [entry["case_key"] for entry in case_entries if not _row_image_id(entry["row"])]
+        if missing_image_ids:
+            raise ValueError(
+                "patient-image mode requires image_id on every row; missing for: "
+                + ", ".join(missing_image_ids[:20])
+            )
+
+    cache_dir = Path(args.pcf_cache_dir).expanduser().resolve() if args.pcf_cache_dir else None
+    if cache_dir is not None:
+        _validate_pcf_cache(case_entries, cache_dir)
+        os.environ["PCF_CACHE_DIR"] = str(cache_dir)
+        os.environ["PCF_CACHE_ONLY"] = "1"
+        os.environ["PCF_CACHE_ENABLED"] = "1"
+
+    gestalt_matcher_cache_dir = (
+        Path(args.gestalt_matcher_cache_dir).expanduser().resolve()
+        if args.gestalt_matcher_cache_dir else None
+    )
+    if gestalt_matcher_cache_dir is not None:
+        _validate_gestalt_matcher_cache(case_entries, gestalt_matcher_cache_dir)
+        args.gestalt_matcher_cache_dir = str(gestalt_matcher_cache_dir)
 
     if args.dry_run:
         for entry in case_entries:
             find_image(entry["row"], str(image_dir))
         print(
-            f"Validated {len(case_entries)} old cases, metadata={metadata_path}, "
+            f"Validated {len(case_entries)} cases, metadata={metadata_path}, "
             f"image_dir={image_dir}; no APIs called."
         )
         return 0
@@ -581,14 +819,22 @@ def main() -> int:
     _write_json(
         output_root / "case_manifest.json",
         {
-            "schema_version": 1,
-            "aggregation_key": "patient_id",
+            "schema_version": 2,
+            "aggregation_keys": {
+                "case": ["patient_id", "image_id"],
+                "unique_patient": ["patient_id"],
+            },
+            "case_key_mode": args.case_key_mode,
+            "case_count": len(case_entries),
+            "unique_patient_count": len({entry["patient_id"] for entry in case_entries}),
+            "cache_policy": _cache_policy_metadata(),
+            "pcf_cache_dir": str(cache_dir) if cache_dir else None,
+            "gestalt_matcher_cache_dir": (
+                str(gestalt_matcher_cache_dir) if gestalt_matcher_cache_dir else None
+            ),
             "cases": [
                 {
-                    "case_key": entry["case_key"],
-                    "patient_id": entry["patient_id"],
-                    "metadata_occurrence": entry["metadata_occurrence"],
-                    "image_id": entry["row"].get("image_id") or entry["row"].get("imageId"),
+                    **_entry_identity(entry),
                     "image_filename": entry["row"].get("image_filename") or entry["row"].get("filename"),
                     "image_sha256": _sha256(find_image(entry["row"], str(image_dir))),
                 }
@@ -636,8 +882,7 @@ def main() -> int:
                 except Exception as exc:
                     error = {
                         "status": "failed",
-                        "case_key": entry["case_key"],
-                        "patient_id": entry["patient_id"],
+                        **_entry_identity(entry),
                         "error_type": type(exc).__name__,
                         "error": str(exc),
                     }
@@ -654,8 +899,7 @@ def main() -> int:
                         case_dir.mkdir(parents=True, exist_ok=True)
                         _write_json(case_dir / "execution_summary.json", error)
                     record = {
-                        "patient_id": entry["patient_id"],
-                        "case_key": entry["case_key"],
+                        **_entry_identity(entry),
                         "status": "failed",
                         "run_dir": str(case_dir),
                         "duration_seconds": None,
@@ -690,7 +934,21 @@ def main() -> int:
                         "zero_shot_reasoning_effort": args.zero_shot_reasoning_effort,
                         "default_max_completion_tokens": 40000,
                     },
-                    "patient_count": len(patient_order),
+                    "evidence_mode": args.evidence_mode,
+                    "case_key_mode": args.case_key_mode,
+                    "aggregation_keys": {
+                        "case": ["patient_id", "image_id"],
+                        "unique_patient": ["patient_id"],
+                    },
+                    "pcf_cache_dir": str(cache_dir) if cache_dir else None,
+                    "gestalt_matcher_cache_dir": (
+                        str(gestalt_matcher_cache_dir) if gestalt_matcher_cache_dir else None
+                    ),
+                    "output_version": (
+                        "legacy-diagnosis/new-external-v1"
+                        if args.evidence_mode == "legacy" else "v2"
+                    ),
+                    "patient_count": len({entry["patient_id"] for entry in case_entries}),
                     "case_count": len(case_entries),
                     "max_parallel_cases": args.max_parallel_cases,
                     "processed_count": len(records),
@@ -718,8 +976,7 @@ def main() -> int:
                 interrupted_at = datetime.now(timezone.utc).isoformat()
                 _write_json(case_dir / "execution_summary.json", {
                     "status": "interrupted",
-                    "patient_id": entry["patient_id"],
-                    "case_key": case_key,
+                    **_entry_identity(entry),
                     "run_dir": str(case_dir),
                     "interrupted_at": interrupted_at,
                 })
@@ -732,8 +989,7 @@ def main() -> int:
                 if phase_results:
                     _write_json(phase_path, phase_results)
                 records.append({
-                    "patient_id": entry["patient_id"],
-                    "case_key": case_key,
+                    **_entry_identity(entry),
                     "status": "interrupted",
                     "run_dir": str(case_dir),
                     "duration_seconds": None,
@@ -750,8 +1006,7 @@ def main() -> int:
                 )
                 is_complete = _case_is_complete(case_dir, expected_config)
                 records.append({
-                    "patient_id": entry["patient_id"],
-                    "case_key": case_key,
+                    **_entry_identity(entry),
                     "status": "completed" if is_complete else "pending",
                     "run_dir": str(case_dir),
                     "duration_seconds": 0.0 if is_complete else None,
@@ -779,8 +1034,29 @@ def main() -> int:
             "zero_shot_reasoning_effort": args.zero_shot_reasoning_effort,
             "default_max_completion_tokens": 40000,
         },
+        "evidence_mode": args.evidence_mode,
+        "cache_mode": args.cache_mode,
+        "literature_cache_dir": os.getenv("LITERATURE_CACHE_DIR")
+        if os.getenv("LITERATURE_CACHE_ENABLED", "0") == "1" else None,
+        "hpo_web_cache_dir": os.getenv("HPO_WEB_CACHE_DIR")
+        if os.getenv("HPO_WEB_CACHE_ENABLED", "0") == "1" else None,
+        "cache_policy": _cache_policy_metadata(),
+        "case_key_mode": args.case_key_mode,
+        "aggregation_keys": {
+            "case": ["patient_id", "image_id"],
+            "unique_patient": ["patient_id"],
+        },
+        "pcf_cache_dir": os.getenv("PCF_CACHE_DIR")
+        if os.getenv("PCF_CACHE_ENABLED", "0") == "1" else None,
+        "gestalt_matcher_cache_dir": (
+            str(gestalt_matcher_cache_dir) if gestalt_matcher_cache_dir else None
+        ),
+        "output_version": (
+            "legacy-diagnosis/new-external-v1"
+            if args.evidence_mode == "legacy" else "v2"
+        ),
         "output_root": str(output_root),
-        "patient_count": len(patient_order),
+        "patient_count": len({entry["patient_id"] for entry in case_entries}),
         "case_count": len(case_entries),
         "max_parallel_cases": args.max_parallel_cases,
         "processed_count": sum(record["status"] != "pending" for record in records),

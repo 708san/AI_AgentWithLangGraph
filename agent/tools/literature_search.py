@@ -14,20 +14,39 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+import fcntl
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable
+from functools import lru_cache
+from contextlib import nullcontext
 
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dotenv import load_dotenv
 
 from .candidate_metadata import canonical_omim_id
 from ..state.state_types import MergedDiseaseCandidateV2, SourceRecord
+from .provider_rate_limiter import request_slot
+
+
+# Load repository configuration before reading NCBI_API_KEY and other module
+# settings.  This is explicit because callers may import this module from a
+# working directory other than the repository root.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(_PROJECT_ROOT / ".env")
 
 
 NCBI_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 EUROPE_PMC_BASE_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+NCBI_BOOKS_OAI_BASE_URL = "https://api.ncbi.nlm.nih.gov/lit/oai/books/"
 DEFAULT_MAX_RESULTS = int(os.getenv("PUBMED_MAX_RESULTS_PER_CANDIDATE", "2"))
+PUBMED_SEARCH_RETMAX = max(
+    DEFAULT_MAX_RESULTS,
+    int(os.getenv("PUBMED_SEARCH_RETMAX_PER_QUERY", "5")),
+)
 DEFAULT_MAX_QUERIES = max(4, int(os.getenv("PUBMED_MAX_QUERIES_PER_CANDIDATE", "6")))
 LITERATURE_MAX_WORKERS = max(1, int(os.getenv("PUBMED_MAX_WORKERS", "2")))
 REQUEST_TIMEOUT = float(os.getenv("PUBMED_REQUEST_TIMEOUT_SECONDS", "20"))
@@ -37,9 +56,14 @@ MAX_FULL_TEXT_LENGTH = int(os.getenv("PMC_MAX_FULL_TEXT_LENGTH", "50000"))
 NCBI_TOOL = os.getenv("NCBI_TOOL", "AI_AgentWithLangGraph")
 NCBI_EMAIL = os.getenv("NCBI_EMAIL", "")
 NCBI_API_KEY = os.getenv("NCBI_API_KEY", "")
+_DEFAULT_NCBI_RPS = "10" if NCBI_API_KEY else "3"
 NCBI_MAX_REQUESTS_PER_SECOND = max(
-    1.0, float(os.getenv("NCBI_MAX_REQUESTS_PER_SECOND", "3"))
+    1.0, float(os.getenv("NCBI_MAX_REQUESTS_PER_SECOND", _DEFAULT_NCBI_RPS))
 )
+LITERATURE_PRIMARY_PROVIDER = os.getenv("LITERATURE_PRIMARY_PROVIDER", "pubmed").strip().lower()
+LITERATURE_CACHE_ENABLED = os.getenv("LITERATURE_CACHE_ENABLED", "0").strip().lower() not in {"0", "false", "no", "off"}
+LITERATURE_CACHE_DIR = os.getenv("LITERATURE_CACHE_DIR", "local_artifacts/cache/literature")
+FETCH_PMC_FULL_TEXT = os.getenv("LITERATURE_FETCH_PMC_FULL_TEXT", "1").strip().lower() in {"1", "true", "yes", "on"}
 EUROPE_PMC_MAX_RESULTS = max(
     1, int(os.getenv("EUROPE_PMC_MAX_RESULTS_PER_CANDIDATE", str(DEFAULT_MAX_RESULTS)))
 )
@@ -49,9 +73,68 @@ EUROPE_PMC_ALLOWED_SOURCES = {
     if value.strip()
 }
 
+_GENE_ASSOCIATION_PATH = _PROJECT_ROOT / "agent" / "data" / "genes_to_disease_hpo_2026-09-01.tsv"
+
 _NCBI_RATE_LOCK = threading.Lock()
 _LAST_NCBI_REQUEST_AT = 0.0
 _NCBI_TRANSIENT_STATUS_CODES = {500, 502, 503, 504}
+_NCBI_GLOBAL_RATE_FILE = os.getenv(
+    "NCBI_GLOBAL_RATE_LIMIT_FILE", "/tmp/ai_agent_with_langgraph_ncbi_rate.lock"
+)
+
+
+def _sanitize_error(value: Any) -> str:
+    """Remove credentials from provider URLs before logging or persisting."""
+    text = str(value or "")
+    try:
+        parts = urlsplit(text)
+        if parts.query:
+            query = [
+                (key, "REDACTED" if key.casefold() in {"api_key", "apikey", "key", "token"} else val)
+                for key, val in parse_qsl(parts.query, keep_blank_values=True)
+            ]
+            text = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    except ValueError:
+        pass
+    return re.sub(r"(?i)(api[_-]?key|token|secret)=([^&\s]+)", r"\1=REDACTED", text)
+
+
+def _cache_path(endpoint: str, params: dict[str, Any], suffix: str) -> str | None:
+    if not LITERATURE_CACHE_ENABLED:
+        return None
+    key = json.dumps({"endpoint": endpoint, "params": params}, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return os.path.join(LITERATURE_CACHE_DIR, f"{digest}.{suffix}")
+
+
+def _read_cached(endpoint: str, params: dict[str, Any], suffix: str) -> Any:
+    path = _cache_path(endpoint, params, suffix)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            if suffix == "json":
+                return json.load(handle)
+            return handle.read()
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_cached(endpoint: str, params: dict[str, Any], suffix: str, value: Any) -> None:
+    path = _cache_path(endpoint, params, suffix)
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            if suffix == "json":
+                json.dump(value, handle, ensure_ascii=False)
+            else:
+                handle.write(str(value))
+        os.replace(temporary, path)
+    except OSError:
+        return
 
 
 class LiteratureProviderUnavailable(RuntimeError):
@@ -93,6 +176,60 @@ def _candidate_value(candidate: Any, key: str, default: Any = None) -> Any:
     return getattr(candidate, key, default)
 
 
+@lru_cache(maxsize=1)
+def _genes_for_omim() -> dict[str, tuple[str, ...]]:
+    """Load exact OMIM-to-gene associations for literature query expansion.
+
+    This is deliberately read-only and conservative.  Multiple genes may map
+    to one disease, but a gene is used as an identity anchor only together
+    with the candidate disease name.  It is never used alone to accept an
+    article for a candidate.
+    """
+    associations: dict[str, set[str]] = {}
+    try:
+        with _GENE_ASSOCIATION_PATH.open(encoding="utf-8", newline="") as handle:
+            import csv
+
+            reader = csv.DictReader(handle, delimiter="\t")
+            for row in reader:
+                if row.get("association_type") != "MENDELIAN":
+                    continue
+                disease_id = canonical_omim_id(row.get("disease_id"))
+                gene = _clean_term(row.get("gene_symbol"))
+                if not disease_id or not gene:
+                    continue
+                associations.setdefault(disease_id, set()).add(gene)
+    except OSError:
+        return {}
+    return {key: tuple(sorted(value)) for key, value in associations.items()}
+
+
+def _candidate_gene_symbols(candidate: Any) -> list[str]:
+    explicit = [
+        _clean_term(value)
+        for value in (_candidate_value(candidate, "gene_symbols", []) or [])
+        if _clean_term(value)
+    ]
+    derived = _genes_for_omim().get(
+        canonical_omim_id(_candidate_value(candidate, "OMIM_id")) or "",
+        (),
+    )
+    return list(dict.fromkeys(explicit + list(derived)))
+
+
+@lru_cache(maxsize=1)
+def _uniquely_mapped_gene_to_omim() -> dict[str, str]:
+    by_gene: dict[str, set[str]] = {}
+    for omim_id, genes in _genes_for_omim().items():
+        for gene in genes:
+            by_gene.setdefault(gene.upper(), set()).add(omim_id)
+    return {
+        gene: next(iter(omim_ids))
+        for gene, omim_ids in by_gene.items()
+        if len(omim_ids) == 1
+    }
+
+
 def _clean_term(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
@@ -102,6 +239,11 @@ def build_literature_queries(
     hpo_labels: Iterable[str] = (),
     retry: bool = False,
 ) -> list[str]:
+    """Build PubMed queries from disease identity only.
+
+    Patient HPOs, genes, and broad phenotype expansions are intentionally not
+    used for disease-information retrieval.
+    """
     disease = _clean_term(_candidate_value(candidate, "disease_name"))
     disease_names = [
         _clean_term(part)
@@ -110,43 +252,13 @@ def build_literature_queries(
     ]
     primary_name = disease_names[0] if disease_names else disease
     omim = canonical_omim_id(_candidate_value(candidate, "OMIM_id"))
-    genes = [_clean_term(value) for value in (_candidate_value(candidate, "gene_symbols", []) or []) if _clean_term(value)]
-    synonyms = [_clean_term(value) for value in (_candidate_value(candidate, "synonyms", []) or []) if _clean_term(value)]
-    phenotypes = [_clean_term(value) for value in (_candidate_value(candidate, "phenotype_labels", []) or []) if _clean_term(value)]
-    hpos = [_clean_term(value) for value in hpo_labels if _clean_term(value)]
-
     queries: list[str] = []
-    # Keep identifier and alternate-name searches ahead of broad phenotype
-    # searches.  Previously the first two exact display-name queries consumed
-    # the default query budget, silently omitting OMIM IDs and synonyms.
     if omim:
         number = re.sub(r"^OMIM:", "", omim, flags=re.IGNORECASE)
         queries.append(f'"{number}"[All Fields]')
     if primary_name:
-        queries.append(f'"{primary_name}"')
-    if genes:
-        query_name = primary_name or disease
-        queries.append(f'("{query_name}" OR {" OR ".join(genes[:3])})')
-    for synonym in synonyms:
-        if synonym.casefold() != primary_name.casefold():
-            queries.append(f'"{synonym}"')
-    for name in disease_names[1:]:
-        if name.casefold() != primary_name.casefold():
-            queries.append(f'"{name}"')
-    feature_terms = list(dict.fromkeys(phenotypes[:2] + hpos[:2]))
-    if genes and feature_terms:
-        queries.append(f'({genes[0]}) AND ({" OR ".join(feature_terms)})')
-    if primary_name and feature_terms:
-        queries.append(f'"{primary_name}" AND ({" OR ".join(feature_terms[:3])})')
-    if retry and primary_name:
-        queries.extend([
-            f'"{primary_name}" AND (genotype OR inheritance OR diagnosis)',
-            f'"{primary_name}" AND ("case report" OR cohort OR series)',
-        ])
-    # A retry gets a small additional budget so the fallback terms are not
-    # appended and then immediately truncated by the original limit.
-    query_limit = DEFAULT_MAX_QUERIES + (2 if retry else 0)
-    return list(dict.fromkeys(query for query in queries if query))[:query_limit]
+        queries.append(f'"{primary_name}"[Title/Abstract]')
+    return list(dict.fromkeys(query for query in queries if query))
 
 
 def _is_ncbi_endpoint(endpoint: str) -> bool:
@@ -169,7 +281,7 @@ def _ncbi_params(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _wait_for_ncbi_slot() -> None:
-    """Apply one process-wide E-utilities rate limit across worker threads."""
+    """Apply one process-wide and cross-process E-utilities rate limit."""
     global _LAST_NCBI_REQUEST_AT
     interval = 1.0 / NCBI_MAX_REQUESTS_PER_SECOND
     with _NCBI_RATE_LOCK:
@@ -179,12 +291,48 @@ def _wait_for_ncbi_slot() -> None:
             time.sleep(wait)
         _LAST_NCBI_REQUEST_AT = time.monotonic()
 
+    # run_all_cases launches one Python process per case.  The in-process lock
+    # above cannot protect NCBI when 12 cases run concurrently, so use a small
+    # shared lock file for a global spacing guarantee on this host.
+    try:
+        Path(_NCBI_GLOBAL_RATE_FILE).parent.mkdir(parents=True, exist_ok=True)
+        with open(_NCBI_GLOBAL_RATE_FILE, "a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.seek(0)
+            raw = handle.read().strip()
+            try:
+                last = float(raw) if raw else 0.0
+            except ValueError:
+                last = 0.0
+            now = time.monotonic()
+            wait = interval - (now - last)
+            if wait > 0:
+                time.sleep(wait)
+            handle.seek(0)
+            handle.truncate()
+            handle.write(str(time.monotonic()))
+            handle.flush()
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        # A local lock-file failure must not make the provider unusable; the
+        # per-process limiter remains active as a safe fallback.
+        return
+
 
 def _request_params(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
     if _is_ncbi_endpoint(endpoint):
-        _wait_for_ncbi_slot()
         return _ncbi_params(params)
     return dict(params)
+
+
+def _provider_context(endpoint: str):
+    if _is_ncbi_endpoint(endpoint) or endpoint.startswith(NCBI_BOOKS_OAI_BASE_URL):
+        return request_slot("ncbi")
+    if EUROPE_PMC_BASE_URL in endpoint:
+        return request_slot("europe_pmc")
+    if "api.orphadata.com" in endpoint.casefold():
+        return request_slot("orphadata")
+    return nullcontext()
 
 
 def _request_json(
@@ -193,14 +341,19 @@ def _request_json(
     params: dict[str, Any],
     retries: int = REQUEST_RETRIES,
     on_error=None,
+    not_found_is_empty: bool = False,
 ) -> dict[str, Any]:
+    cached = _read_cached(endpoint, params, "json")
+    if isinstance(cached, dict):
+        return cached
     for attempt in range(retries + 1):
         try:
-            response = session.get(
-                endpoint,
-                params=_request_params(endpoint, params),
-                timeout=REQUEST_TIMEOUT,
-            )
+            with _provider_context(endpoint):
+                response = session.get(
+                    endpoint,
+                    params=_request_params(endpoint, params),
+                    timeout=REQUEST_TIMEOUT,
+                )
             if response.status_code == 429 and attempt < retries:
                 retry_after = response.headers.get("Retry-After")
                 try:
@@ -209,19 +362,30 @@ def _request_json(
                     delay = 2 ** attempt
                 time.sleep(delay)
                 continue
+            # Some identity lookup APIs use 404 to mean that the requested
+            # record does not exist. Callers may opt into treating that as a
+            # normal empty result so they can try a secondary query (for
+            # example, a disease-name lookup after an OMIM lookup).
+            if response.status_code == 404 and not_found_is_empty:
+                _write_cached(endpoint, params, "json", {})
+                return {}
             if _is_literature_endpoint(endpoint) and response.status_code in _NCBI_TRANSIENT_STATUS_CODES:
-                message = f"{response.status_code} Server Error for url: {getattr(response, 'url', endpoint)}"
+                message = _sanitize_error(
+                    f"{response.status_code} Server Error for url: {getattr(response, 'url', endpoint)}"
+                )
                 if on_error:
                     on_error(message)
                 raise LiteratureProviderUnavailable(message)
             response.raise_for_status()
-            return response.json()
+            payload = response.json()
+            _write_cached(endpoint, params, "json", payload)
+            return payload
         except (requests.RequestException, ValueError) as exc:
             if attempt >= retries:
                 if on_error:
-                    on_error(str(exc))
+                    on_error(_sanitize_error(exc))
                 if _is_literature_endpoint(endpoint):
-                    raise LiteratureProviderUnavailable(str(exc)) from exc
+                    raise LiteratureProviderUnavailable(_sanitize_error(exc)) from exc
                 return {}
             time.sleep(2 ** attempt)
     return {}
@@ -234,13 +398,17 @@ def _request_text(
     retries: int = REQUEST_RETRIES,
     on_error=None,
 ) -> str:
+    cached = _read_cached(endpoint, params, "xml")
+    if isinstance(cached, str):
+        return cached
     for attempt in range(retries + 1):
         try:
-            response = session.get(
-                endpoint,
-                params=_request_params(endpoint, params),
-                timeout=REQUEST_TIMEOUT,
-            )
+            with _provider_context(endpoint):
+                response = session.get(
+                    endpoint,
+                    params=_request_params(endpoint, params),
+                    timeout=REQUEST_TIMEOUT,
+                )
             if response.status_code == 429 and attempt < retries:
                 retry_after = response.headers.get("Retry-After")
                 try:
@@ -250,18 +418,22 @@ def _request_text(
                 time.sleep(delay)
                 continue
             if _is_literature_endpoint(endpoint) and response.status_code in _NCBI_TRANSIENT_STATUS_CODES:
-                message = f"{response.status_code} Server Error for url: {getattr(response, 'url', endpoint)}"
+                message = _sanitize_error(
+                    f"{response.status_code} Server Error for url: {getattr(response, 'url', endpoint)}"
+                )
                 if on_error:
                     on_error(message)
                 raise LiteratureProviderUnavailable(message)
             response.raise_for_status()
-            return response.text
+            payload = response.text
+            _write_cached(endpoint, params, "xml", payload)
+            return payload
         except requests.RequestException as exc:
             if attempt >= retries:
                 if on_error:
-                    on_error(str(exc))
+                    on_error(_sanitize_error(exc))
                 if _is_literature_endpoint(endpoint):
-                    raise LiteratureProviderUnavailable(str(exc)) from exc
+                    raise LiteratureProviderUnavailable(_sanitize_error(exc)) from exc
                 return ""
             time.sleep(2 ** attempt)
     return ""
@@ -307,6 +479,73 @@ def _parse_article(article: ET.Element) -> dict[str, Any]:
     }
 
 
+def search_pubmed_articles_by_name(
+    disease_name: str,
+    max_results: int,
+    omim_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Search PubMed by disease name and OMIM identity only.
+
+    This small adapter is for the legacy diagnosis route: it returns parsed
+    article metadata while reusing the repository's .env loading, API key,
+    request pacing, retry, and disk cache behavior.
+    """
+    session = requests.Session()
+    queries = []
+    omim = canonical_omim_id(omim_id)
+    if omim:
+        queries.append(re.sub(r"^OMIM:", "", omim, flags=re.IGNORECASE) + "[All Fields]")
+    if _clean_term(disease_name):
+        queries.append(f'"{_clean_term(disease_name)}"[Title/Abstract]')
+    search_params = {
+        "db": "pubmed",
+        "term": " OR ".join(queries),
+        "retmode": "json",
+        "retmax": max(1, int(max_results)),
+        "sort": "relevance",
+    }
+    search_payload = _request_json(
+        session,
+        f"{NCBI_BASE_URL}/esearch.fcgi",
+        search_params,
+    )
+    ids = search_payload.get("esearchresult", {}).get("idlist", [])
+    if not ids:
+        return []
+
+    xml = _request_text(
+        session,
+        f"{NCBI_BASE_URL}/efetch.fcgi",
+        {"db": "pubmed", "id": ",".join(ids), "retmode": "xml"},
+    )
+    if not xml:
+        return []
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise LiteratureProviderUnavailable("PubMed returned invalid XML") from exc
+    articles = []
+    omim_number = re.sub(r"^OMIM:", "", omim or "", flags=re.IGNORECASE)
+    disease_phrase = _clean_term(disease_name).casefold()
+    for node in root.findall(".//PubmedArticle"):
+        article = _parse_article(node)
+        haystack = f"{article.get('title', '')} {article.get('abstract', '')}".casefold()
+        omim_match = bool(
+            omim_number
+            and re.search(
+                rf"\b(?:omim|mim)\s*[:#]?\s*{re.escape(omim_number)}\b",
+                haystack,
+                flags=re.IGNORECASE,
+            )
+        )
+        name_match = bool(disease_phrase and disease_phrase in haystack)
+        if not (omim_match or name_match):
+            continue
+        article["search_query"] = search_params["term"]
+        articles.append(article)
+    return articles
+
+
 def build_europepmc_queries(
     candidate: MergedDiseaseCandidateV2,
     retry: bool = False,
@@ -319,30 +558,13 @@ def build_europepmc_queries(
         if _clean_term(part)
     ]
     primary_name = names[0] if names else disease
-    genes = [
-        _clean_term(value)
-        for value in (_candidate_value(candidate, "gene_symbols", []) or [])
-        if _clean_term(value)
-    ]
-    synonyms = [
-        _clean_term(value)
-        for value in (_candidate_value(candidate, "synonyms", []) or [])
-        if _clean_term(value)
-    ]
     queries: list[str] = []
     if primary_name:
         queries.append(f'"{primary_name}"')
-    if primary_name and genes:
-        queries.append(f'"{primary_name}" AND ({" OR ".join(genes[:3])})')
-    for synonym in synonyms:
-        if synonym.casefold() != primary_name.casefold():
-            queries.append(f'"{synonym}"')
-    for name in names[1:]:
-        if name.casefold() != primary_name.casefold():
-            queries.append(f'"{name}"')
-    if retry and primary_name:
-        queries.append(f'"{primary_name}" AND (genotype OR inheritance OR diagnosis)')
-    return list(dict.fromkeys(query for query in queries if query))[:DEFAULT_MAX_QUERIES]
+    omim = canonical_omim_id(_candidate_value(candidate, "OMIM_id"))
+    if omim:
+        queries.append(omim)
+    return list(dict.fromkeys(query for query in queries if query))
 
 
 def _strip_html(value: Any) -> str:
@@ -457,6 +679,22 @@ def _family_terms(text: str) -> list[str]:
     return [term for term in re.findall(r"[a-z0-9]+", text) if len(term) >= 2]
 
 
+def _has_positive_family_term(text: str, terms: Iterable[str]) -> bool:
+    """Avoid treating negated mentions as identity evidence."""
+    haystack = str(text or "").casefold()
+    for term in terms:
+        term = str(term or "").casefold().strip()
+        if len(term) < 4 or not re.search(rf"\b{re.escape(term)}\b", haystack):
+            continue
+        if re.search(
+            rf"\b(?:without|absence of|lacks?|lack of|not)\s+(?:\w+\s+){{0,2}}{re.escape(term)}\b",
+            haystack,
+        ):
+            continue
+        return True
+    return False
+
+
 def matches_candidate_identity(article: dict[str, Any], candidate: MergedDiseaseCandidateV2) -> bool:
     """Reject an article that explicitly belongs to a different subtype.
 
@@ -469,6 +707,7 @@ def matches_candidate_identity(article: dict[str, Any], candidate: MergedDisease
     raw_haystack = f"{article.get('title', '')} {article.get('abstract', '')}"
     haystack = raw_haystack.casefold()
     disease_name = _clean_term(_candidate_value(candidate, "disease_name", ""))
+    candidate_omim = canonical_omim_id(_candidate_value(candidate, "OMIM_id"))
     candidate_numbers = _subtype_numbers(disease_name)
     if not candidate_numbers:
         compact_name = re.sub(r"[^a-z0-9]", "", disease_name.casefold())
@@ -488,16 +727,46 @@ def matches_candidate_identity(article: dict[str, Any], candidate: MergedDisease
         synonym for synonym in synonyms
         if re.fullmatch(r"[A-Z][A-Z0-9-]{2,7}", synonym)
     ]
+    genes = _candidate_gene_symbols(candidate)
     terms = [
         disease_name,
         " ".join(family_terms),
         re.sub(r"^omim:", "", _clean_term(_candidate_value(candidate, "OMIM_id", "")), flags=re.IGNORECASE),
         *(synonym for synonym in synonyms if synonym not in abbreviations),
-        *(_candidate_value(candidate, "gene_symbols", []) or []),
+        *genes,
     ]
     terms = [_clean_term(term).casefold() for term in terms if _clean_term(term)]
-    if any(len(term) >= 4 and term in haystack for term in terms):
+    exact_name_terms = [
+        _clean_term(disease_name),
+        *synonyms,
+        re.sub(r"^omim:", "", _clean_term(_candidate_value(candidate, "OMIM_id", "")), flags=re.IGNORECASE),
+    ]
+    if any(len(term) >= 4 and term.casefold() in haystack for term in exact_name_terms if term):
         return True
+
+    # A generic family-level paper is usable when it does not explicitly
+    # identify a conflicting subtype.  This preserves broad syndrome reviews
+    # while the subtype guard above rejects papers for a different numbered
+    # entity.
+    family_terms = [term for term in _family_terms(disease_name) if len(term) >= 4]
+    if family_terms and all(term in haystack for term in family_terms):
+        return True
+
+    # A derived gene is useful for finding papers whose title uses an accepted
+    # gene-related alias instead of the current OMIM title.  Require the
+    # candidate's disease-family wording as well; gene-only matches are not
+    # sufficient because one gene can have multiple disease entities.
+    if genes:
+        gene_match = any(
+            re.search(rf"(?<![A-Za-z0-9]){re.escape(gene)}(?![A-Za-z0-9])", raw_haystack, flags=re.IGNORECASE)
+            for gene in genes
+        )
+        unique_gene_match = any(
+            _uniquely_mapped_gene_to_omim().get(gene.upper()) == candidate_omim
+            for gene in genes
+        )
+        if gene_match and unique_gene_match and family_terms and _has_positive_family_term(raw_haystack, family_terms):
+            return True
 
     return any(
         re.search(
@@ -555,7 +824,7 @@ def _source_from_article(
         if pmid
         else f"https://europepmc.org/article/{'PMC' if pmcid else 'MED'}/{pmcid or doi}"
     )
-    if pmcid:
+    if pmcid and FETCH_PMC_FULL_TEXT:
         try:
             pmc_content = _fetch_pmc_full_text(session, pmcid)
         except LiteratureProviderUnavailable:
@@ -585,7 +854,7 @@ def _source_from_article(
         candidate_ids=[candidate_id],
         disease_name=_candidate_value(candidate, "disease_name"),
         OMIM_id=canonical_omim_id(_candidate_value(candidate, "OMIM_id")),
-        gene_symbols=list(_candidate_value(candidate, "gene_symbols", []) or []),
+        gene_symbols=_candidate_gene_symbols(candidate),
         content_type=content_type,
         raw_content=content,
         search_query=f"{provider}:{query}",
@@ -694,6 +963,16 @@ def search_candidate_literature(
 ) -> list[SourceRecord]:
     session = session or requests.Session()
     provider_state = provider_state or _ProviderState()
+    if LITERATURE_PRIMARY_PROVIDER == "europe_pmc" and not provider_state.is_europe_pmc_unavailable():
+        europe_sources = search_candidate_literature_europe_pmc(
+            candidate,
+            existing_sources=existing_sources,
+            retry=retry,
+            session=session,
+            provider_state=provider_state,
+        )
+        if europe_sources:
+            return europe_sources
     if provider_state.is_ncbi_unavailable():
         print(
             "[Literature] PubMed unavailable for this run; "
@@ -735,7 +1014,13 @@ def search_candidate_literature(
             search_payload = _request_json(
                 session,
                 f"{NCBI_BASE_URL}/esearch.fcgi",
-                {"db": "pubmed", "term": query, "retmode": "json", "retmax": DEFAULT_MAX_RESULTS},
+                {
+                    "db": "pubmed",
+                    "term": query,
+                    "retmode": "json",
+                    "retmax": PUBMED_SEARCH_RETMAX,
+                    "sort": "relevance",
+                },
                 on_error=query_diagnostic["errors"].append,
             )
         except LiteratureProviderUnavailable as exc:
@@ -842,7 +1127,7 @@ def search_candidate_literature(
                 candidate_ids=[candidate_id],
                 disease_name=_candidate_value(candidate, "disease_name"),
                 OMIM_id=canonical_omim_id(_candidate_value(candidate, "OMIM_id")),
-                gene_symbols=list(_candidate_value(candidate, "gene_symbols", []) or []),
+                gene_symbols=_candidate_gene_symbols(candidate),
                 content_type=content_type,
                 raw_content=content,
                 search_query=query,

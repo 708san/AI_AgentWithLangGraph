@@ -11,6 +11,8 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from ..llm.llm_wrapper import extract_text_content
+
 
 DEFAULT_MAX_FEATURES = 12
 DEFAULT_MAX_TITLE_CHARS = 80
@@ -156,7 +158,7 @@ def _invoke_llm(
     else:
         raise TypeError("llm must be callable or expose invoke().")
 
-    return msg.content if hasattr(msg, "content") else str(msg)
+    return extract_text_content(msg)
 
 
 def _load_llm(model_name: str) -> Any:

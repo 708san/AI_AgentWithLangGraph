@@ -69,7 +69,7 @@ def build_reference_records(
     references = []
     for source_id in sorted(evidence_by_source):
         source = source_map[source_id]
-        if not source.citation_allowed or source.source_type != "literature":
+        if not source.citation_allowed or source.source_type not in {"literature", "database"}:
             continue
         references.append(
             ReferenceRecord(
@@ -122,7 +122,11 @@ def validate_v2_output(
             errors.append(
                 f"Bilingual descriptions cite different Evidence items: {item.candidate_id}"
             )
-        if marker_ids != set(item.evidence_ids):
+        # V2 diagnosis Evidence is attached after reasoning. The structured
+        # evidence_ids relationship is authoritative; inline markers are an
+        # optional presentation aid and are only required to be internally
+        # consistent when the model supplied any.
+        if marker_ids and marker_ids != set(item.evidence_ids):
             errors.append(
                 f"Inline Evidence markers and evidence_ids do not match: {item.candidate_id}"
             )
@@ -142,7 +146,7 @@ def validate_v2_output(
             source = source_map.get(evidence_item.source_id)
             if not source:
                 errors.append(f"Evidence source is missing: {evidence_item.source_id}")
-            elif source.source_type != "literature" or not source.citation_allowed:
+            elif source.source_type not in {"literature", "database"} or not source.citation_allowed:
                 errors.append(f"Non-citable source used as diagnosis evidence: {source.source_id}")
         candidate_evidence = [
             evidence_map[evidence_id]
@@ -152,7 +156,8 @@ def validate_v2_output(
         has_literature_support = any(
             evidence_item.support == "supports"
             and source_map.get(evidence_item.source_id)
-            and source_map[evidence_item.source_id].source_type == "literature"
+            and source_map[evidence_item.source_id].source_type in {"literature", "database"}
+            and source_map[evidence_item.source_id].citation_allowed
             for evidence_item in candidate_evidence
         )
         if item.literature_status == "supported" and not has_literature_support:

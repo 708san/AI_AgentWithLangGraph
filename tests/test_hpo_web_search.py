@@ -6,7 +6,9 @@ from agent.tools.HPOwebReserch import (
     _fallback_queries,
     generate_queries,
     search_hpo_terms,
+    summarize_content,
 )
+from agent.tools.diseaseSearch import summarize_text
 
 
 class HPOWebSearchTests(unittest.TestCase):
@@ -53,6 +55,35 @@ class HPOWebSearchTests(unittest.TestCase):
             "microcephaly developmental delay disorder",
         ])
         self.assertEqual(len(queries), 4)
+
+    def test_summarize_content_accepts_responses_api_text_blocks(self):
+        llm = SimpleNamespace(
+            generate=lambda _prompt: SimpleNamespace(
+                content=[
+                    {"type": "text", "text": "Disease: Example syndrome"},
+                    {"type": "text", "text": "Key Phenotypes: hypotonia"},
+                ]
+            )
+        )
+
+        summary = summarize_content({"llm": llm}, "clinical article")
+
+        self.assertEqual(
+            summary,
+            "Disease: Example syndrome\nKey Phenotypes: hypotonia",
+        )
+
+    def test_disease_summary_accepts_responses_api_text_blocks(self):
+        llm = SimpleNamespace(
+            generate=lambda _prompt: SimpleNamespace(
+                content=[{"type": "text", "text": "Disease: Example syndrome"}]
+            )
+        )
+
+        self.assertEqual(
+            summarize_text("clinical article", llm),
+            "Disease: Example syndrome",
+        )
 
     def test_search_failure_is_supplemental_and_returns_empty(self):
         with patch("agent.tools.HPOwebReserch.DDGS", side_effect=RuntimeError("network down")):

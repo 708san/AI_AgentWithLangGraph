@@ -17,6 +17,27 @@ Each profile records:
 - output types
 - evidence mode
 - whether external APIs are expected
+- request-result cache default, when the profile exposes a cache mode
+
+Image-case single and batch runners default to `--cache-mode disabled`. For
+experiments, `--cache-mode experiment` enables literature, HPO web, and PCF
+caches; `--cache-mode pcf-only` enables only the PCF cache. A GestaltMatcher
+image cache is selected independently with `--gestalt-matcher-cache-dir`. The
+GeneReviews chapter catalog is shared static knowledge at
+`agent/data/knowledge/gene_reviews_catalog.json`; diagnosis runs read it but do
+not refresh it. Administrators update it explicitly with
+`python -m agent.admin.update_gene_reviews_catalog`.
+
+When request-result caching is enabled, the runners use the fixed, git-ignored
+`local_artifacts/cache/` location by default, with separate `literature`,
+`hpo_web_v2`, and `pcf` subdirectories. Set
+`AI_AGENT_EXPERIMENT_CACHE_ROOT` to select an alternate cache root. Cache misses
+use the normal provider request path and save successful results there. PCF
+cache entries retain the adapter's top-five ranked results. `--pcf-cache-dir` remains the separate option
+for a prepopulated, cache-only batch. The batch runner defaults to 10
+concurrent cases; set `--max-parallel-cases` to tune it. Cache-mode policy and
+paths are owned by `scripts/experiments/image_case_cache_policy.py`, outside
+the agent.
 
 The profiles are descriptions, not a replacement for the scripts yet. A later
 refactor can use them to select the canonical command while preserving a

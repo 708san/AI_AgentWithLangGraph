@@ -121,6 +121,27 @@ def _enrich_reference_block(reference_text: Optional[str], source_records) -> Op
     )
 
 
+def _reference_matches_candidate(reference: str, diagnosis: DiagnosisFormat) -> bool:
+    """Require candidate identity before attaching a legacy citation.
+
+    Legacy references are numbered globally, so a numeric citation alone is
+    not sufficient. Prefer OMIM identity; fall back to a normalized disease
+    name. If neither identity is present, the reference is unsafe to attach
+    to a candidate-specific diagnosis.
+    """
+    text = str(reference or "")
+    reference_omim = canonical_omim_id(re.search(r"OMIM\s*:?\s*(\d{6})", text, re.IGNORECASE).group(0) if re.search(r"OMIM\s*:?\s*(\d{6})", text, re.IGNORECASE) else None)
+    diagnosis_omim = canonical_omim_id(getattr(diagnosis, "OMIM_id", None))
+    if diagnosis_omim and reference_omim:
+        return diagnosis_omim == reference_omim
+    if reference_omim or diagnosis_omim:
+        return False
+    disease_name = re.sub(r"\([^)]*\)", " ", str(getattr(diagnosis, "disease_name", "") or ""))
+    disease_key = re.sub(r"[^a-z0-9]+", " ", disease_name.lower()).strip()
+    reference_key = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    return bool(disease_key and len(disease_key) >= 8 and disease_key in reference_key)
+
+
 def _filter_and_renumber_references(reference_text: Optional[str], source_records):
     """Keep the old numbered-string format while retaining only PubMed/PMC items."""
     entries = _parse_reference_entries(reference_text)
@@ -173,32 +194,75 @@ def attach_diagnosis_references(diagnosis_output: DiagnosisOutput, source_record
         source_records,
     )
     diagnosis_output.reference = reference_block
+    parsed_entries = _parse_reference_entries(diagnosis_output.reference)
     for diagnosis in diagnosis_output.ans:
-        diagnosis.description = _rewrite_citations(diagnosis.description or "", old_to_new)
+        candidate_old_to_new = {
+            old_id: new_id
+            for old_id, new_id in old_to_new.items()
+            if _reference_matches_candidate(parsed_entries.get(old_id, ""), diagnosis)
+        }
+        diagnosis.description = _rewrite_citations(
+            diagnosis.description or "", candidate_old_to_new
+        )
         original_ids = _reference_ids_from_description(
             diagnosis.description or "",
             _parse_reference_entries(diagnosis_output.reference),
         )
         # Descriptions have already been renumbered, so these IDs are current IDs.
         reference_ids = original_ids
-        mapped = [enriched_entries[reference_id] for reference_id in reference_ids if reference_id in enriched_entries]
+        mapped = [
+            enriched_entries[reference_id]
+            for reference_id in reference_ids
+            if reference_id in enriched_entries
+            and _reference_matches_candidate(enriched_entries[reference_id], diagnosis)
+        ]
         existing = []
         for reference in list(getattr(diagnosis, "reference", []) or []):
             numeric_match = re.fullmatch(r"\s*\[?(\d+)\]?\.?\s*", str(reference))
             if numeric_match and int(numeric_match.group(1)) in enriched_entries:
-                existing.append(enriched_entries[int(numeric_match.group(1))])
-            elif is_pubmed_reference(_enrich_reference(str(reference), source_records)):
-                existing.append(_enrich_reference(str(reference), source_records))
+                candidate_reference = enriched_entries[int(numeric_match.group(1))]
+                if _reference_matches_candidate(candidate_reference, diagnosis):
+                    existing.append(candidate_reference)
+            else:
+                enriched_reference = _enrich_reference(str(reference), source_records)
+                if (
+                    is_pubmed_reference(enriched_reference)
+                    and _reference_matches_candidate(enriched_reference, diagnosis)
+                ):
+                    existing.append(enriched_reference)
         diagnosis.reference = list(
             dict.fromkeys(reference for reference in existing + mapped if is_pubmed_reference(reference))
         )
     return diagnosis_output
 
 
+def _response_content_to_text(content) -> str:
+    """Normalize Chat/Responses API content blocks for the legacy parser."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        return "\n".join(
+            text
+            for text in (_response_content_to_text(item) for item in content)
+            if text
+        )
+    if isinstance(content, dict):
+        for key in ("text", "content", "value", "output_text"):
+            if key in content:
+                return _response_content_to_text(content[key])
+        return ""
+    for key in ("text", "content", "value", "output_text"):
+        value = getattr(content, key, None)
+        if value is not None:
+            return _response_content_to_text(value)
+    return str(content) if content is not None else ""
+
+
 def parse_diagnosis_text(text: str) -> DiagnosisOutput:
     """
     LLMのテキスト出力をパースしてDiagnosisOutputオブジェクトに変換する。
     """
+    text = _response_content_to_text(text)
     cases = []
     # Extract cases
     case_blocks = re.findall(r"===CASE_START===(.*?)===CASE_END===", text, re.DOTALL)
@@ -354,7 +418,10 @@ def createDiagnosis(state: State) -> Optional[DiagnosisOutput]:
 def _v2_status(candidate: MergedDiseaseCandidateV2, evidence: list[EvidenceItem], sources: list[SourceRecord]) -> str:
     candidate_evidence = [item for item in evidence if item.candidate_id == candidate.candidate_id]
     source_map = {source.source_id: source for source in sources}
-    if any(item.support == "contradicts" for item in candidate_evidence) and not any(
+    if any(
+        item.support == "contradicts" and item.evidence_type == "phenotype_mismatch"
+        for item in candidate_evidence
+    ) and not any(
         item.support == "supports" for item in candidate_evidence
     ):
         return "contradictory"
@@ -464,7 +531,7 @@ def _v2_regeneration_prompt(original_prompt: str, output, validation: dict) -> s
     )
 
 
-def createDiagnosisV2(state: State) -> tuple[DiagnosisOutputV2 | None, str, dict]:
+def createDiagnosisV2_legacy_complex(state: State) -> tuple[DiagnosisOutputV2 | None, str, dict]:
     """Generate a bilingual tentative diagnosis with one identity-safe retry."""
     llm = state.get("llm")
     candidates = enrich_candidates(state.get("mergedDiseaseCandidates", []) or [])
@@ -575,3 +642,115 @@ EVIDENCE:\n{chr(10).join(evidence_text) or 'No validated Evidence'}"""
 
     validation["status"] = "fallback_after_regeneration"
     return fallback(), current_prompt, validation
+
+
+def createDiagnosisV2(state: State) -> tuple[DiagnosisOutput | None, str, dict]:
+    """Run the 1120 Tentative prompt/parser inside the v2 graph.
+
+    The v2 graph keeps its native merged-candidate State, but the model-facing
+    prompt, free-text response format, and parser match the 1120 baseline.
+    Candidate IDs are attached only by downstream v2 packaging/search code.
+    """
+    # Keep the exact merged names/rankings produced by the shared 1120
+    # merge node. Metadata enrichment canonicalizes display names and would
+    # otherwise alter the Tentative prompt even though candidate IDs are only
+    # needed later for v2 packaging.
+    candidates = state.get("mergedDiseaseCandidates", []) or []
+    llm = state.get("llm")
+    validation = {"status": "not_run", "attempts": [], "errors": []}
+    if not llm:
+        return None, "", {"status": "failed", "attempts": [], "errors": ["LLM instance not found."]}
+    if not candidates:
+        return DiagnosisOutput(ans=[]), "", {"status": "empty_input", "attempts": [], "errors": []}
+
+    legacy_candidates = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            candidate = candidate.model_dump() if hasattr(candidate, "model_dump") else vars(candidate)
+        rankings = []
+        for support in candidate.get("tool_rankings", candidate.get("tool_supports", [])):
+            if not isinstance(support, dict):
+                support = support.model_dump() if hasattr(support, "model_dump") else vars(support)
+            rankings.append({
+                "tool": support.get("tool"),
+                "rank": support.get("rank"),
+                "score": support.get("score"),
+                "matched_hpo_id": support.get("matched_hpo_id"),
+                "note": support.get("note"),
+            })
+        legacy_candidates.append({
+            "disease_name": candidate.get("disease_name"),
+            "OMIM_id": candidate.get("OMIM_id"),
+            "consensus_count": candidate.get("consensus_count", 0),
+            "best_rank": candidate.get("best_rank", 9999),
+            "tool_rankings": rankings,
+        })
+
+    gestalt_matcher_results = state.get("GestaltMatcher", [])
+    phenobrain_results = state.get("phenoBrain", [])
+    has_gestalt = gestalt_matcher_results and len(gestalt_matcher_results) > 0
+    source_labels = ["PubCaseFinder", "Zero-Shot Diagnosis"]
+    if has_gestalt:
+        source_labels.append("GestaltMatcher")
+    if phenobrain_results:
+        source_labels.append("PhenoBrain")
+    source_labels.append("Phenotype Similarity Search")
+
+    candidate_lines = []
+    for index, candidate in enumerate(legacy_candidates, 1):
+        tool_parts = []
+        for ranking in candidate["tool_rankings"]:
+            rank_text = f"rank {ranking.get('rank')}" if ranking.get("rank") is not None else "rank N/A"
+            score = ranking.get("score")
+            score_text = f", score {score:.3f}" if isinstance(score, (int, float)) else ""
+            matched_hpo = ranking.get("matched_hpo_id")
+            matched_text = f", matched HPO: {matched_hpo}" if matched_hpo else ""
+            note = ranking.get("note")
+            note_text = f", note: {note}" if note else ""
+            tool_parts.append(
+                f"{ranking.get('tool', 'UnknownTool')} ({rank_text}{score_text}{matched_text}{note_text})"
+            )
+        candidate_lines.append(
+            f"{index}. {candidate['disease_name']} "
+            f"(OMIM: {omim_number(candidate.get('OMIM_id')) or 'N/A'}, "
+            f"supported by {candidate.get('consensus_count', 0)} tool(s), "
+            f"best tool rank: {candidate.get('best_rank', 'N/A')})\n"
+            f"   Tool rankings: {'; '.join(tool_parts) if tool_parts else 'No tool ranking details.'}"
+        )
+    merged_candidate_text = "\n".join(candidate_lines) or "No merged disease candidates."
+    web_results = state.get("webresources", []) or []
+    web_text = "\n".join(
+        f"- {item.get('title', 'No Title')}\n  URL: {item.get('url', 'N/A')}\n  "
+        f"{item.get('content') or item.get('snippet', 'No Content')}"
+        for item in web_results
+    ) if web_results else "No relevant web search results found."
+    prompt_template = prompt_dict["diagnosis_prompt"] if has_gestalt else prompt_dict["diagnosis_prompt_no_gestalt"]
+    prompt = build_prompt(prompt_template, {
+        "hpo_list": ", ".join((state.get("hpoDict", {}) or {}).values()),
+        "absent_hpo_list": ", ".join(
+            value for value in (state.get("absentHpoDict", {}) or {}).values() if value
+        ) if state.get("use_absentHPO") else "",
+        "use_absentHPO": state.get("use_absentHPO", False),
+        "onset": state.get("onset") or "Unknown",
+        "sex": state.get("sex") or "Unknown",
+        "merged_candidate_sources": ", ".join(source_labels),
+        "merged_candidate_results": merged_candidate_text,
+        "web_search_results": web_text,
+    })
+    try:
+        response = llm.invoke_with_content_filter_retry(
+            llm.llm,
+            [HumanMessage(content=prompt)],
+            context="Diagnosis",
+        )
+        output = parse_diagnosis_text(response.content)
+        output = attach_diagnosis_references(
+            output,
+            source_records=web_results + (state.get("memory", []) or []),
+        )
+        validation["status"] = "accepted" if output and output.ans else "empty_output"
+        return output, prompt, validation
+    except Exception as exc:
+        validation["status"] = "failed"
+        validation["errors"].append(f"{type(exc).__name__}: {exc}")
+        return None, prompt, validation

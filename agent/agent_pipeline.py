@@ -15,14 +15,13 @@ from agent.nodes import (
     diseaseNormalizeForFinalNode, HPOwebSearchNode,
     NormalizePCFNode, NormalizeGestaltMatcherNode, NormalizeZeroShotNode, DiseaseSearchWithHPONode,
     PhenoBrainNode, mergeCandidateResultsNode,
-    candidateMetadataNode, literatureSearchNode, evidenceExtractionNode,
-    diagnosisOutputValidationNode,
+    evidenceExtractionNode,
+    diagnosisOutputValidationNode, candidateIdentitySearchNode,
 )
-from agent.state.state_types import ReflectionOutputV2
 
 
 DEFAULT_MODEL_NAME = "gpt-5-4"
-DEFAULT_REASONING_EFFORT = "medium"
+DEFAULT_REASONING_EFFORT = "none"
 DEFAULT_ZERO_SHOT_MODEL_NAME = "gpt-5-4"
 DEFAULT_ZERO_SHOT_REASONING_EFFORT = "high"
 DEFAULT_MAX_FLOW_ITERATIONS = 0
@@ -178,8 +177,7 @@ class RareDiseaseDiagnosisPipeline:
                 item for item in NODE_DEFINITIONS
                 if item[0] not in {"diseaseSearchNode"}
             ] + [
-                ("candidateMetadataNode", candidateMetadataNode),
-                ("literatureSearchNode", literatureSearchNode),
+                ("candidateIdentitySearchNode", candidateIdentitySearchNode),
                 ("evidenceExtractionNode", evidenceExtractionNode),
                 ("diagnosisOutputValidationNode", diagnosisOutputValidationNode),
             ]
@@ -204,44 +202,19 @@ class RareDiseaseDiagnosisPipeline:
                 ("createHPODictNode", "HPOwebSearchNode"),
                 ("createHPODictNode", "DiseaseSearchWithHPONode"),
                 (["NormalizeZeroShotNode", "NormalizePCFNode", "NormalizeGestaltMatcherNode", "DiseaseSearchWithHPONode", "PhenoBrainNode"], "mergeCandidateResultsNode"),
-                (["mergeCandidateResultsNode", "HPOwebSearchNode"], "candidateMetadataNode"),
-                ("candidateMetadataNode", "createDiagnosisNode"),
+                (["mergeCandidateResultsNode", "HPOwebSearchNode"], "createDiagnosisNode"),
                 ("createDiagnosisNode", "diseaseNormalizeNode"),
-                ("diseaseNormalizeNode", "literatureSearchNode"),
-                ("literatureSearchNode", "evidenceExtractionNode"),
-                ("evidenceExtractionNode", "reflectionNode"),
+                ("diseaseNormalizeNode", "candidateIdentitySearchNode"),
+                ("candidateIdentitySearchNode", "reflectionNode"),
+                ("reflectionNode", "finalDiagnosisNode"),
                 ("finalDiagnosisNode", "diseaseNormalizeForFinalNode"),
-                ("diseaseNormalizeForFinalNode", "diagnosisOutputValidationNode"),
+                ("diseaseNormalizeForFinalNode", "evidenceExtractionNode"),
+                ("evidenceExtractionNode", "diagnosisOutputValidationNode"),
                 ("diagnosisOutputValidationNode", END),
             ]
             for src, dst in v2_edges:
                 graph_builder.add_edge(src, dst)
 
-            def after_v2_reflection_edge(state: State):
-                reflection = state.get("reflection")
-                iteration = state.get("flow_iteration", 0)
-                maximum = state.get("max_flow_iterations", DEFAULT_MAX_FLOW_ITERATIONS)
-                if not isinstance(reflection, ReflectionOutputV2) or not reflection.ans:
-                    return "ProceedToFinalDiagnosisNode"
-                # Retry only candidates whose retrieval/Evidence remains
-                # unresolved. Missing literature for every candidate is not
-                # required, and it is never a clinical rejection rule.
-                has_unresolved_literature = any(
-                    item.literature_status in {"not_retrieved", "insufficient"}
-                    for item in reflection.ans
-                )
-                if has_unresolved_literature and iteration < maximum:
-                    return "RetryLiteratureSearchNode"
-                return "ProceedToFinalDiagnosisNode"
-
-            graph_builder.add_conditional_edges(
-                "reflectionNode",
-                after_v2_reflection_edge,
-                path_map={
-                    "RetryLiteratureSearchNode": "literatureSearchNode",
-                    "ProceedToFinalDiagnosisNode": "finalDiagnosisNode",
-                },
-            )
             return graph_builder.compile()
         
         def after_reflection_edge(state: State):
@@ -332,6 +305,7 @@ class RareDiseaseDiagnosisPipeline:
             "flow_iteration": 0,
             "max_flow_iterations": max_flow_iterations,
             "tentativeDiagnosis": None,
+            "reflection_input_indices": [],
             "zeroShotRaw": None,
             "zeroShotValidation": None,
             "tentativeRaw": None,

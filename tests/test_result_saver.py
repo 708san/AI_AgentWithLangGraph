@@ -54,6 +54,35 @@ class ResultSaverTests(unittest.TestCase):
             self.assertTrue((node_dir / "patient_42" / "PCFnode.json").is_file())
             self.assertTrue((node_dir / "patient_42.json").is_file())
 
+    def test_lightweight_audit_keeps_node_and_external_artifacts_without_cumulative_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_dir = Path(tmp) / "results"
+            node_dir = Path(tmp) / "node_results"
+            state = {
+                "patient_id": "42",
+                "evidence_mode": "v2",
+                "sources": [],
+                "evidence": [],
+                "pubCaseFinder": [],
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENT_RESULT_DIR": str(result_dir),
+                    "AGENT_NODE_RESULT_DIR": str(node_dir),
+                    "AGENT_SAVE_CUMULATIVE_STATE": "0",
+                    "AGENT_SAVE_PHASE_RESULTS": "0",
+                },
+                clear=False,
+            ):
+                save_node_result("PCFnode", {"pubCaseFinder": [{"rank": 1}]}, state)
+
+            self.assertTrue((result_dir / "external_response.json").is_file())
+            self.assertTrue((result_dir / "pubCaseFinder.json").is_file())
+            self.assertTrue((node_dir / "42" / "PCFnode.json").is_file())
+            self.assertFalse((result_dir / "phase_results.json").exists())
+            self.assertFalse((node_dir / "42.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

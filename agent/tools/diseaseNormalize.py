@@ -17,6 +17,7 @@ from .candidate_metadata import (
     parse_omim_id,
     resolve_known_disease_identity,
 )
+from .gene_disease_mapping import resolve_gene_to_omim_disease
 
 load_dotenv()
 
@@ -90,6 +91,10 @@ def normalize_gestalt_results(state: State) -> list:
         if omim_id_num and omim_id_num in omim_mapping_by_number:
             # GestaltMatcherの出力キーに合わせて 'syndrome_name' を更新
             result["syndrome_name"] = omim_mapping_by_number[omim_id_num]
+        elif not omim_id_num:
+            gene_mapping = resolve_gene_to_omim_disease(result.get("syndrome_name"))
+            if gene_mapping:
+                result["omim_id"], result["syndrome_name"] = gene_mapping
     return gestalt_results
 
 def normalize_zeroshot_results(

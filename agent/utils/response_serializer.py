@@ -79,7 +79,7 @@ def _to_public_value(value: Any) -> Any:
 
 def _source_is_public_citation(source: dict[str, Any]) -> bool:
     return (
-        source.get("source_type") == "literature"
+        source.get("source_type") in {"literature", "database"}
         and bool(source.get("citation_allowed"))
         and bool(source.get("url") or source.get("identifier"))
     )
@@ -690,8 +690,14 @@ def serialize_public_state(state: dict) -> dict:
         "zeroShotValidation",
         "tentativeRaw",
         "tentativeValidation",
+        "reflection_input_indices",
     }
     response = _to_public_value({key: value for key, value in state.items() if key not in internal_only})
+    if isinstance(response, dict) and response.get("evidence_mode") == "legacy":
+        # Legacy State keeps retrieved provider records in memory.  Expose a
+        # compact, provenance-only view so the run can be audited without
+        # reconstructing sources from LLM reference prose.
+        response["sources"] = _structured_memory_sources(response.get("memory"))
     if isinstance(response, dict) and response.get("evidence_mode") == "v2":
         return _project_v2(response)
     return response
@@ -744,6 +750,7 @@ def _compatibility_diagnosis_block(value: Any) -> dict[str, Any] | None:
         "reference_details": value.get("reference_details", []),
         "validation_status": value.get("validation_status"),
         "validation_errors": value.get("validation_errors", []),
+        "candidate_comparisons": value.get("candidate_comparisons", []),
     }
     return result
 
@@ -775,7 +782,12 @@ def _compatibility_reflection_block(
             {
                 # Established reflection keys.
                 "references": reflection_references,
-                "Correctness": item.get("correctness"),
+                "Correctness": item.get("Correctness", item.get("correctness")),
+                "retention_decision": item.get("retention_decision", "uncertain"),
+                "phenotype_fit": item.get("phenotype_fit", "unknown"),
+                "contradiction_status": item.get("contradiction_status", "unknown"),
+                "literature_assessment": item.get("literature_assessment", "unavailable"),
+                "decision_basis": item.get("decision_basis", ""),
                 "disease_name": item.get("disease_name", item.get("disease_name_en", "")),
                 "PatientSummary": item.get("patient_summary_en", ""),
                 "DiagnosisAnalysis": item.get("diagnosis_analysis_en", ""),
@@ -825,12 +837,16 @@ def serialize_external_compatibility(state: dict) -> dict[str, Any]:
     wrappers and diagnosis/reflection keys while sourcing all references from
     validated v2 Evidence rather than copying free-form LLM references.
     """
+    if isinstance(state, dict) and state.get("evidence_mode") == "legacy":
+        return serialize_legacy_external_compatibility(state)
     raw = _to_public_value({
         key: value
         for key, value in state.items()
         if key not in EXECUTION_ONLY_KEYS | {"zeroShotRaw", "zeroShotValidation", "tentativeRaw", "tentativeValidation"}
     })
-    if not isinstance(raw, dict) or raw.get("evidence_mode") != "v2":
+    if not isinstance(raw, dict):
+        return raw
+    if raw.get("evidence_mode") != "v2":
         return raw
 
     raw_sources = [
@@ -848,7 +864,7 @@ def serialize_external_compatibility(state: dict) -> dict[str, Any]:
         str(source.get("source_id"))
         for source in raw_sources
         if source.get("source_id")
-        and source.get("source_type") == "literature"
+        and source.get("source_type") in {"literature", "database"}
         and source.get("citation_allowed")
         and (source.get("url") or source.get("identifier"))
     }
@@ -940,6 +956,273 @@ def serialize_external_compatibility(state: dict) -> dict[str, Any]:
         "validation_status": projected.get("validation_status"),
         "validation_errors": projected.get("validation_errors", []),
     })
+    return result
+
+
+def _legacy_reference_entries(
+    value: Any,
+    structured_sources: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse bibliography entries from the legacy numbered reference block."""
+    if not isinstance(value, str) or not value.strip():
+        return []
+    matches = list(re.finditer(
+        r"(?ms)^\s*(?:\[(\d+)\]|(\d+)[.)])\s*(.*?)(?=^\s*(?:\[\d+\]|\d+[.)])\s|\Z)",
+        value,
+    ))
+    entries = []
+    for match in matches:
+        number = int(match.group(1) or match.group(2))
+        text = re.sub(r"\s+", " ", match.group(3)).strip()
+        url_match = re.search(r"https?://[^\s)\]>]+", text)
+        url = url_match.group(0).rstrip(".,;") if url_match else None
+        source_match = re.match(r"\[([^\]]+)\]", text)
+        source_name = source_match.group(1).strip() if source_match else "Legacy reference"
+        identifier = None
+        for pattern, prefix in (
+            (r"\bPMID\s*:?\s*(\d+)\b", "PMID:"),
+            (r"\bPMC\s*:?\s*(\d+)\b", "PMCID:PMC"),
+            (r"\b(10\.\d{4,9}/[^\s]+)", "DOI:"),
+        ):
+            found = re.search(pattern, text, re.IGNORECASE)
+            if found:
+                identifier = prefix + found.group(1).rstrip(".,;")
+                break
+        title = text
+        if source_match:
+            title = title[source_match.end():].strip(" :;-")
+        if url:
+            title = title.replace(url, "").strip(" :;,-")
+        title = re.sub(r"\b(?:PMID|PMCID|DOI)\s*:?\s*\S+", "", title, flags=re.IGNORECASE).strip(" :;,-")
+        entries.append({
+            "number": number,
+            "source_name": source_name,
+            "title": title or text,
+            "identifier": identifier,
+            "url": url,
+            "legacy_text": text,
+        })
+    # Legacy prompts emit free-form bibliography text.  When a URL or provider
+    # can be matched to a structured retrieved source, replace the guessed
+    # source/title with authoritative metadata from State.
+    structured_sources = structured_sources or []
+    for entry in entries:
+        url = entry.get("url")
+        matches = [
+            source for source in structured_sources
+            if url and source.get("url") == url
+        ]
+        if not matches:
+            text_lower = str(entry.get("legacy_text", "")).casefold()
+            provider_tokens = {
+                "gene reviews": "GeneReviews",
+                "medgen": "MedGen",
+                "pubmed": "PubMed",
+            }
+            for token, provider in provider_tokens.items():
+                if token in text_lower:
+                    matches = [
+                        source for source in structured_sources
+                        if source.get("source_name") == provider
+                        and (
+                            str(source.get("title", "")).casefold() in text_lower
+                            or str(source.get("disease_name", "")).casefold() in text_lower
+                        )
+                    ]
+                    if matches:
+                        break
+        if matches:
+            source = matches[0]
+            entry["source_name"] = source.get("source_name") or entry["source_name"]
+            entry["title"] = source.get("title") or entry["title"]
+            entry["identifier"] = source.get("identifier") or entry.get("identifier")
+            entry["source_id"] = source.get("source_id")
+            entry["url"] = source.get("url") or entry.get("url")
+    return entries
+
+
+def _structured_memory_sources(memory: Any) -> list[dict[str, Any]]:
+    """Project retrieved State memory into auditable source metadata.
+
+    The provider payload remains in State memory; this public projection keeps
+    only identity/provenance fields and never turns provider text into a title.
+    """
+    if not isinstance(memory, list):
+        return []
+    sources = []
+    seen = set()
+    for item in memory:
+        if not isinstance(item, dict):
+            continue
+        provider = str(item.get("provider") or "").strip()
+        if not provider:
+            continue
+        source_id = str(item.get("source_id") or "").strip()
+        url = item.get("url")
+        key = source_id or f"{provider}:{url}:{item.get('title', '')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        sources.append({
+            "source_id": source_id or key,
+            "source_type": item.get("source_type") or "literature",
+            "source_name": provider,
+            "title": item.get("title") or f"{provider} record",
+            "url": url,
+            "identifier": item.get("identifier") or source_id or None,
+            "candidate_ids": item.get("candidate_ids") or [],
+            "disease_name": item.get("disease_name"),
+            "OMIM_id": item.get("OMIM_id"),
+            "content_type": item.get("content_type") or "database_record",
+            "retrieval_status": item.get("retrieval_status") or "retrieved",
+            "search_query": item.get("search_query") or None,
+            "attempted": item.get("attempted", False),
+            "search_result_count": item.get("search_result_count", 0),
+            "failure_reason": item.get("failure_reason") or None,
+            "candidate_chapters": item.get("candidate_chapters") or [],
+        })
+    return sources
+
+
+def _legacy_diagnosis_block(value: Any, references_by_number: dict[int, dict[str, Any]]) -> Any:
+    if not isinstance(value, dict):
+        return value
+    answers = []
+    for raw_item in value.get("ans", []) or []:
+        if not isinstance(raw_item, dict):
+            continue
+        item = dict(raw_item)
+        description = str(item.get("description") or "")
+        numbers = []
+        for group in re.findall(r"\[((?:\d+\s*,\s*)*\d+)\]", description):
+            for token in group.split(","):
+                number = int(token.strip())
+                if number in references_by_number and number not in numbers:
+                    numbers.append(number)
+        for reference_text in item.get("reference", []) or []:
+            text = str(reference_text)
+            url_match = re.search(r"https?://[^\s)\]>]+", text)
+            normalized_url = url_match.group(0).rstrip(".,;") if url_match else None
+            for number, reference in references_by_number.items():
+                if normalized_url and normalized_url == reference.get("url") and number not in numbers:
+                    numbers.append(number)
+        public_details = [
+            {key: field for key, field in references_by_number[number].items() if key != "legacy_text"}
+            for number in numbers
+        ]
+        item.update({
+            "OMIM_id": omim_curie(item.get("OMIM_id")),
+            "candidate_id": omim_curie(item.get("OMIM_id")),
+            "disease_name_en": item.get("disease_name"),
+            "description_en": description,
+            "citation_numbers": numbers,
+            "reference_numbers": numbers,
+            "reference_details": public_details,
+        })
+        answers.append(item)
+    referenced = []
+    referenced.extend(references_by_number)
+    return {
+        "ans": answers,
+        "reference": value.get("reference"),
+        "references": [
+            {key: field for key, field in references_by_number[number].items() if key != "legacy_text"}
+            for number in referenced
+        ],
+        "reference_details": [
+            {key: field for key, field in references_by_number[number].items() if key != "legacy_text"}
+            for number in referenced
+        ],
+        "validation_status": "partial",
+        "validation_errors": ["Legacy route does not emit a structured Evidence ledger."],
+    }
+
+
+def serialize_legacy_external_compatibility(state: dict) -> dict[str, Any]:
+    """Project legacy diagnosis output into the versioned external wrapper.
+
+    Diagnosis text and ordering are preserved. Only bibliography metadata is
+    normalized; no Evidence claims are inferred from legacy free-form text.
+    """
+    raw = _to_public_value({
+        key: value for key, value in state.items()
+        if key not in EXECUTION_ONLY_KEYS | {
+            "zeroShotRaw", "zeroShotValidation", "tentativeRaw", "tentativeValidation"
+        }
+    })
+    if not isinstance(raw, dict):
+        raise TypeError("Legacy pipeline state must serialize to an object.")
+
+    final = raw.get("finalDiagnosis") if isinstance(raw.get("finalDiagnosis"), dict) else {}
+    tentative = raw.get("tentativeDiagnosis") if isinstance(raw.get("tentativeDiagnosis"), dict) else {}
+    memory_sources = _structured_memory_sources(raw.get("memory"))
+    references = _legacy_reference_entries(final.get("reference"), memory_sources)
+    if not references:
+        references = _legacy_reference_entries(tentative.get("reference"), memory_sources)
+    by_number = {item["number"]: item for item in references}
+    sources = list(memory_sources)
+    source_keys = {item.get("source_id") for item in sources}
+    public_references = []
+    for item in references:
+        source_id = f"LEGACY-SRC-{item['number']}"
+        legacy_source = {
+            "source_id": source_id,
+            "source_type": "literature",
+            "source_name": item["source_name"],
+            "title": item["title"],
+            "url": item.get("url"),
+            "identifier": item.get("identifier"),
+            "citation_allowed": bool(item.get("url") or item.get("identifier")),
+        }
+        if item.get("source_id") in source_keys:
+            legacy_source["linked_source_id"] = item.get("source_id")
+        sources.append(legacy_source)
+        public_references.append({
+            key: value for key, value in item.items() if key != "legacy_text"
+        } | {"source_id": source_id, "evidence": []})
+
+    def wrapped(key: str, legacy_key: str) -> dict[str, Any]:
+        return {key: _legacy_diagnosis_block(raw.get(legacy_key), by_number)}
+
+    reflection_value = raw.get("reflection")
+    reflection_items = []
+    if isinstance(reflection_value, dict):
+        for item in reflection_value.get("ans", []) or []:
+            if isinstance(item, dict):
+                reflection_items.append({
+                    "Correctness": item.get("Correctness"),
+                    "disease_name": item.get("disease_name", ""),
+                    "PatientSummary": item.get("PatientSummary", ""),
+                    "DiagnosisAnalysis": item.get("DiagnosisAnalysis", ""),
+                    "references": item.get("references", []) or [],
+                    "retention_decision": item.get("retention_decision", "uncertain"),
+                    "phenotype_fit": item.get("phenotype_fit", "unknown"),
+                    "contradiction_status": item.get("contradiction_status", "unknown"),
+                    "literature_assessment": item.get("literature_assessment", "unavailable"),
+                    "decision_basis": item.get("decision_basis", ""),
+                })
+
+    result = {
+        "schema_version": 1,
+        "output_version": "legacy-diagnosis/new-external-v1",
+        "evidence_mode": "legacy",
+        "zeroShotResult": {"zeroShotResult": _to_public_value(raw.get("zeroShotResult"))},
+        "pubCaseFinder": {"pubCaseFinder": _to_public_value(raw.get("pubCaseFinder", []))},
+        "GestaltMatcher": {"GestaltMatcher": _to_public_value(raw.get("GestaltMatcher", []))},
+        "PhenotypeSearchResult": {"phenotypeSearchResult": _to_public_value(raw.get("phenotypeSearchResult"))},
+        "mergedDiseaseCandidates": {"mergedDiseaseCandidates": _to_public_value(raw.get("mergedDiseaseCandidates", []))},
+        "tentativeDiagnosis": wrapped("tentativeDiagnosis", "tentativeDiagnosis"),
+        "reflection": {"reflection": {"ans": reflection_items}},
+        "finalDiagnosis": wrapped("finalDiagnosis", "finalDiagnosis"),
+        "sources": sources,
+        "evidence": [],
+        "references": public_references,
+        "validation_status": "partial",
+        "validation_errors": ["Legacy route does not emit a structured Evidence ledger."],
+    }
+    result["external_response"] = {
+        key: value for key, value in result.items() if key != "external_response"
+    }
     return result
 
 

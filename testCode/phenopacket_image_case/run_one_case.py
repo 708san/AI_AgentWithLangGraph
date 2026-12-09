@@ -13,7 +13,6 @@ Each run creates an ignored directory containing:
     input/phenopacket.json       materialized Phenopacket input
     input/metadata_row.json      source TSV row
     input/face_image.*           copied image used by GestaltMatcher
-    logs/agent.log               node results/prompts from pipeline logging
     logs/runtime.log             stdout/stderr from the execution
     results/public_response.json frontend-facing serialized State (pipeline-native)
     results/relevant_results.json compact frontend-compatible tool/diagnosis/evidence view
@@ -28,11 +27,17 @@ Each run creates an ignored directory containing:
     results/sources.json           source ledger (pipeline-native)
     results/evidence.json          extracted evidence with traceable IDs (pipeline-native)
     results/references.json        numbered references joined to evidence (pipeline-native)
-    results/external_response.json all external-compatible node outputs (pipeline-native)
+    results/external_response.json versioned external projection (legacy mode is post-hoc)
     results/output_contract.json  checks for the v2/frontend output contract
     results/timing_summary.json   node, pipeline, and total elapsed time
-    node_results/<patient_id>.json accumulated internal State and per-node snapshots
+    results/prompt_manifest.json prompt hashes and optional prompt text
+    node_results/<patient_id>/<node>.json per-node audit snapshots (opt-in)
     execution_summary.json       paths, input identity, and execution status
+
+The image-case runner intentionally omits the large cumulative State JSON and
+incremental ``results/phase_results.json``. The individual node snapshots,
+tool outputs, ``external_response.json``, ``node_status.json``, and runtime
+logs remain available for evaluation and failure diagnosis.
 """
 
 from __future__ import annotations
@@ -65,7 +70,7 @@ EVIDENCE_MODE = "v2"
 # local so planning, --help, and unit tests do not import LangGraph before a
 # case is actually launched.
 DEFAULT_MODEL_NAME = "gpt-5-4"
-DEFAULT_REASONING_EFFORT = "medium"
+DEFAULT_REASONING_EFFORT = "none"
 DEFAULT_ZERO_SHOT_MODEL_NAME = "gpt-5-4"
 DEFAULT_ZERO_SHOT_REASONING_EFFORT = "high"
 DEFAULT_MAX_FLOW_ITERATIONS = 0
@@ -95,6 +100,49 @@ def _write_json(path: Path, value: Any) -> None:
         json.dumps(_jsonable(value), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _write_error_summary(results_dir: Path, runtime_log_path: Path) -> Path:
+    """Persist counts and structured node errors without copying the log."""
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "node_errors": [],
+        "runtime_counts": {},
+    }
+    status_path = results_dir / "node_status.json"
+    if status_path.is_file():
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            payload["node_errors"] = [
+                {
+                    "node": name,
+                    "status": value.get("status"),
+                    "error_type": value.get("error_type"),
+                    "error_message": value.get("error_message"),
+                    "retry_count": value.get("retry_count", 0),
+                }
+                for name, value in (status.get("nodes", {}) or {}).items()
+                if value.get("status") == "failed" or value.get("error_type")
+            ]
+        except (OSError, json.JSONDecodeError):
+            payload["node_status_parse_error"] = True
+    if runtime_log_path.is_file():
+        try:
+            text = runtime_log_path.read_text(encoding="utf-8", errors="replace")
+            for label, marker in {
+                "tracebacks": "Traceback (most recent call last)",
+                "errors": "ERROR",
+                "timeouts": "timed out",
+                "rate_limits": "429",
+                "literature_diagnostics": "[LiteratureSearchDiagnostic]",
+                "serializer_warnings": "PydanticSerializationUnexpectedValue",
+            }.items():
+                payload["runtime_counts"][label] = text.count(marker)
+        except OSError:
+            payload["runtime_log_read_error"] = True
+    path = results_dir / "error_summary.json"
+    _write_json(path, payload)
+    return path
 
 
 def _mark_phase_status(results_dir: Path, status: str, **extra: Any) -> None:
@@ -283,6 +331,41 @@ def _validate_v2_public_response(response: dict[str, Any]) -> dict[str, Any]:
     return {"passed": not errors, "errors": errors, "warnings": warnings}
 
 
+def _validate_legacy_external_response(response: dict[str, Any]) -> dict[str, Any]:
+    """Validate the post-hoc legacy projection without judging its diagnosis."""
+    errors: list[str] = []
+    external = response.get("external_response")
+    if not isinstance(external, dict):
+        return {"passed": False, "errors": ["external_response must be an object."], "warnings": []}
+    if external.get("output_version") != "legacy-diagnosis/new-external-v1":
+        errors.append("Unexpected legacy external output version.")
+    references = external.get("references")
+    if not isinstance(references, list) or any(not isinstance(item, dict) for item in references):
+        errors.append("external_response.references must be an array of objects.")
+        references = []
+    reference_numbers = {item.get("number") for item in references if isinstance(item, dict)}
+    final_wrapper = external.get("finalDiagnosis")
+    final = final_wrapper.get("finalDiagnosis") if isinstance(final_wrapper, dict) else None
+    if not isinstance(final, dict) or not isinstance(final.get("ans"), list):
+        errors.append("external_response.finalDiagnosis.finalDiagnosis.ans must be an array.")
+    else:
+        for item in final.get("ans", []):
+            if not isinstance(item, dict):
+                errors.append("Final diagnosis entries must be objects.")
+                continue
+            numbers = item.get("citation_numbers", []) or []
+            if not set(numbers).issubset(reference_numbers):
+                errors.append("Final diagnosis citation has no matching reference.")
+            cited = {int(value) for value in re.findall(r"\[(\d+)\]", str(item.get("description", "")))}
+            if not cited.issubset(reference_numbers):
+                errors.append("Final diagnosis text contains an unmapped citation.")
+    return {
+        "passed": not errors,
+        "errors": errors,
+        "warnings": ["Legacy route has no structured Evidence ledger; bibliography was projected from legacy references."],
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run exactly one image-backed Phenopacket case and save all artifacts."
@@ -307,13 +390,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Stable output key; use an image-qualified key for duplicate patient IDs.",
     )
+    parser.add_argument(
+        "--gestalt-matcher-cache-dir",
+        default=None,
+        help="Use a validated image_id-keyed GestaltMatcher cache without calling the API.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL_NAME)
     parser.add_argument("--zero-shot-model", default=DEFAULT_ZERO_SHOT_MODEL_NAME)
+    parser.add_argument(
+        "--evidence-mode",
+        choices=("legacy", "v2"),
+        default=EVIDENCE_MODE,
+        help="Diagnosis flow to execute; legacy preserves the old diagnosis sequence.",
+    )
     parser.add_argument(
         "--reasoning-effort",
         choices=("none", "low", "medium", "high", "xhigh"),
         default=DEFAULT_REASONING_EFFORT,
-        help="Reasoning effort for GPT-5 models. Defaults to medium.",
+        help="Reasoning effort for GPT-5 models. Defaults to none.",
     )
     parser.add_argument(
         "--zero-shot-reasoning-effort",
@@ -322,6 +416,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Separate reasoning effort for Zero-shot. Defaults to high.",
     )
     parser.add_argument("--max-flow-iterations", type=int, default=DEFAULT_MAX_FLOW_ITERATIONS)
+    parser.add_argument(
+        "--cache-mode", choices=("experiment", "pcf-only", "disabled"), default="disabled",
+        help=("Cache policy: experiment enables literature/HPO/PCF, pcf-only enables PCF, "
+              "disabled turns off request-result caches (default). GM cache is selected separately."),
+    )
+    parser.add_argument(
+        "--gene-reviews",
+        dest="gene_reviews_enabled",
+        action="store_true",
+        default=True,
+        help="Retrieve candidate-matched GeneReviews chapters from NCBI Bookshelf (default).",
+    )
+    parser.add_argument(
+        "--no-gene-reviews",
+        dest="gene_reviews_enabled",
+        action="store_false",
+        help="Disable GeneReviews retrieval for this run.",
+    )
+    parser.add_argument(
+        "--gene-reviews-max-results",
+        type=_positive_int,
+        default=1,
+        help="Maximum GeneReviews chapters retained per candidate. Defaults to 1.",
+    )
     parser.add_argument("--use-phenobrain", action="store_true")
     parser.add_argument("--use-absent-hpo", action="store_true")
     parser.add_argument(
@@ -336,17 +454,31 @@ def _build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Maximum concurrent candidate Evidence extractions. Defaults to 3.",
     )
+    parser.add_argument(
+        "--reflection-max-workers",
+        type=_positive_int,
+        default=2,
+        help="Maximum concurrent per-candidate Reflection calls. Defaults to 2.",
+    )
     return parser
 
 
 def main() -> int:
     args = _build_parser().parse_args()
+    from scripts.experiments.image_case_cache_policy import (
+        configure_cache_policy,
+    )
+    cache_policy = configure_cache_policy(args.cache_mode)
+    if args.cache_mode == "disabled" and args.gestalt_matcher_cache_dir:
+        raise ValueError("GestaltMatcher cache cannot be used with --cache-mode disabled.")
     case_key = args.case_key or f"patient_{args.patient_id}"
     started = time.monotonic()
     started_at = datetime.now(timezone.utc)
     run_dir: Path | None = None
     previous_result_dir = os.environ.get("AGENT_RESULT_DIR")
     previous_node_result_dir = os.environ.get("AGENT_NODE_RESULT_DIR")
+    image_id = None
+    phenopacket_id = None
 
     try:
         # Importing this adapter keeps the legacy TSV-to-Phenopacket mapping in
@@ -372,6 +504,17 @@ def main() -> int:
             occurrence=args.metadata_occurrence,
         )
         phenopacket = row_to_phenopacket(row)
+        image_id = (row.get("image_id") or row.get("imageId") or "").strip() or None
+        if args.gestalt_matcher_cache_dir:
+            if not image_id:
+                raise ValueError("GestaltMatcher cache requires image_id in the metadata row")
+            os.environ["GESTALT_MATCHER_CACHE_DIR"] = str(
+                Path(args.gestalt_matcher_cache_dir).expanduser().resolve()
+            )
+            os.environ["GESTALT_MATCHER_CACHE_IMAGE_ID"] = image_id
+            os.environ["GESTALT_MATCHER_CACHE_PATIENT_ID"] = str(args.patient_id)
+            os.environ["GESTALT_MATCHER_CACHE_ONLY"] = "1"
+        phenopacket_id = phenopacket.get("id")
         source_image = find_image(row, str(image_dir))
         run_dir = _existing_or_new_run_dir(
             Path(args.output_root).expanduser().resolve(),
@@ -396,7 +539,8 @@ def main() -> int:
         run_info = {
             "case_key": case_key,
             "patient_id": str(args.patient_id),
-            "phenopacket_id": phenopacket.get("id"),
+            "image_id": image_id,
+            "phenopacket_id": phenopacket_id,
             "metadata_occurrence": args.metadata_occurrence,
             "metadata_source": str(metadata_path),
             "metadata_sha256": _sha256(metadata_path),
@@ -418,9 +562,11 @@ def main() -> int:
         _write_json(run_dir / "run_info.json", run_info)
 
         run_config = {
-            "runner": "phenopacket_image_case_v2",
+            "runner": f"phenopacket_image_case_{args.evidence_mode}",
             "case_key": case_key,
             "patient_id": str(args.patient_id),
+            "image_id": image_id,
+            "phenopacket_id": phenopacket_id,
             "metadata_source": str(metadata_path),
             "metadata_sha256": run_info["metadata_sha256"],
             "image_dir": str(image_dir),
@@ -433,11 +579,32 @@ def main() -> int:
             or "high",
             "default_max_completion_tokens": 40000,
             "max_flow_iterations": args.max_flow_iterations,
+            "gene_reviews_enabled": args.gene_reviews_enabled,
+            "gene_reviews_max_results": args.gene_reviews_max_results,
             "use_phenobrain": args.use_phenobrain,
             "use_absent_hpo": args.use_absent_hpo,
             "pubmed_max_workers": args.pubmed_max_workers,
+            "pubmed_search_retmax_per_query": os.getenv("PUBMED_SEARCH_RETMAX_PER_QUERY", "5"),
             "evidence_max_workers": args.evidence_max_workers,
-            "evidence_mode": EVIDENCE_MODE,
+            "reflection_max_workers": args.reflection_max_workers,
+            "literature_primary_provider": os.getenv("LITERATURE_PRIMARY_PROVIDER", "pubmed"),
+            "literature_cache_enabled": os.getenv("LITERATURE_CACHE_ENABLED", "0"),
+            "hpo_web_cache_enabled": os.getenv("HPO_WEB_CACHE_ENABLED", "0"),
+            "pcf_cache_enabled": os.getenv("PCF_CACHE_ENABLED", "0"),
+            "literature_request_retries": os.getenv("LITERATURE_REQUEST_RETRIES", "1"),
+            "literature_fetch_pmc_full_text": os.getenv("LITERATURE_FETCH_PMC_FULL_TEXT", "1"),
+            "pcf_cache_dir": os.getenv("PCF_CACHE_DIR") if os.getenv("PCF_CACHE_ENABLED", "0") == "1" else None,
+            "pcf_cache_only": os.getenv("PCF_CACHE_ONLY", "0") == "1",
+            "gestalt_matcher_cache_dir": os.getenv("GESTALT_MATCHER_CACHE_DIR")
+            if os.getenv("GESTALT_MATCHER_CACHE_ONLY", "0") == "1" else None,
+            "gestalt_matcher_cache_only": os.getenv("GESTALT_MATCHER_CACHE_ONLY", "0") == "1",
+            "evidence_mode": args.evidence_mode,
+            "cache_mode": args.cache_mode,
+            "cache_policy": cache_policy,
+            "literature_cache_dir": os.getenv("LITERATURE_CACHE_DIR")
+            if os.getenv("LITERATURE_CACHE_ENABLED", "0") == "1" else None,
+            "hpo_web_cache_dir": os.getenv("HPO_WEB_CACHE_DIR")
+            if os.getenv("HPO_WEB_CACHE_ENABLED", "0") == "1" else None,
         }
         _write_json(run_dir / "run_config.json", run_config)
 
@@ -445,10 +612,23 @@ def main() -> int:
         # cumulative per-node State in a separate folder for audit/debugging.
         os.environ["AGENT_RESULT_DIR"] = str(results_dir)
         os.environ["AGENT_NODE_RESULT_DIR"] = str(node_results_dir)
+        # Keep the audit artifacts useful without duplicating the full state
+        # after every node. Individual node JSONs, tool outputs, external_response,
+        # node_status, and runtime/agent logs remain enabled.
+        os.environ["AGENT_SAVE_CUMULATIVE_STATE"] = "0"
+        os.environ["AGENT_SAVE_PHASE_RESULTS"] = "0"
+        # Keep the default run small: canonical outputs, prompt hashes, node
+        # status, and runtime errors are sufficient for routine evaluation.
+        # Set AGENT_SAVE_NODE_SNAPSHOTS=1 before invoking the runner when a
+        # full per-node audit is required.
+        os.environ.setdefault("AGENT_SAVE_NODE_SNAPSHOTS", "0")
         # The worker limits are read at module import time, so set them before
         # importing the pipeline inside the redirected execution block.
         os.environ["PUBMED_MAX_WORKERS"] = str(args.pubmed_max_workers)
         os.environ["EVIDENCE_MAX_WORKERS"] = str(args.evidence_max_workers)
+        os.environ["REFLECTION_MAX_WORKERS"] = str(args.reflection_max_workers)
+        os.environ["GENEREVIEWS_ENABLED"] = "1" if args.gene_reviews_enabled else "0"
+        os.environ["GENEREVIEWS_MAX_RESULTS"] = str(args.gene_reviews_max_results)
 
         runtime_log_path = logs_dir / "runtime.log"
         pipeline_started = time.monotonic()
@@ -457,6 +637,7 @@ def main() -> int:
                 # Import after AGENT_RESULT_DIR is set so save_result writes
                 # into this isolated run directory.
                 from agent.agent_pipeline import RareDiseaseDiagnosisPipeline
+                from agent.utils.response_serializer import serialize_legacy_external_compatibility
                 from agent.utils.profiler import profiler
 
                 profiler.reset()
@@ -466,7 +647,11 @@ def main() -> int:
                     reasoning_effort=args.reasoning_effort,
                     zero_shot_model_name=args.zero_shot_model,
                     zero_shot_reasoning_effort=args.zero_shot_reasoning_effort,
-                    enable_log=True,
+                    # Node snapshots and runtime.log provide the useful audit
+                    # trail. Avoid duplicating every prompt/result in agent.log
+                    # unless the runner is explicitly extended with a verbose
+                    # logging option.
+                    enable_log=False,
                     log_filename="agent.log",
                     log_dir=str(logs_dir),
                 )
@@ -488,7 +673,7 @@ def main() -> int:
                     use_absentHPO=args.use_absent_hpo,
                     use_phenobrain=args.use_phenobrain,
                     public_response=False,
-                    evidence_mode=EVIDENCE_MODE,
+                    evidence_mode=args.evidence_mode,
                     max_flow_iterations=args.max_flow_iterations,
                 )
         timing = _build_timing_summary(
@@ -512,7 +697,12 @@ def main() -> int:
                 f"Pipeline did not emit its external response: {external_response_path}"
             )
         public_response = json.loads(public_response_path.read_text(encoding="utf-8"))
-        output_contract = _validate_v2_public_response(public_response)
+        if args.evidence_mode == "legacy":
+            legacy_external_response = serialize_legacy_external_compatibility(state)
+            _write_json(external_response_path, legacy_external_response)
+            output_contract = _validate_legacy_external_response(legacy_external_response)
+        else:
+            output_contract = _validate_v2_public_response(public_response)
         relevant_results = {
             "input": run_info,
             "tool_results": {
@@ -538,13 +728,14 @@ def main() -> int:
 
         _write_json(results_dir / "relevant_results.json", relevant_results)
         _write_json(results_dir / "output_contract.json", output_contract)
+        error_summary_path = _write_error_summary(results_dir, runtime_log_path)
 
         # Always leave the frontend-facing JSON behind, even when the contract
         # check fails.  This makes the failed artifact inspectable instead of
         # hiding the actual response behind the assertion.
         if not output_contract["passed"]:
             raise AssertionError(
-                "V2 frontend output contract failed: "
+                f"{args.evidence_mode} external output contract failed: "
                 + "; ".join(output_contract["errors"])
             )
 
@@ -553,11 +744,18 @@ def main() -> int:
             "status": "completed",
             "case_key": case_key,
             "patient_id": str(args.patient_id),
+            "image_id": image_id,
+            "phenopacket_id": phenopacket_id,
             "model": args.model,
-            "evidence_mode": EVIDENCE_MODE,
+            "evidence_mode": args.evidence_mode,
+            "external_response_version": (
+                "legacy-diagnosis/new-external-v1"
+                if args.evidence_mode == "legacy" else "v2"
+            ),
             "worker_config": {
                 "pubmed_max_workers": args.pubmed_max_workers,
                 "evidence_max_workers": args.evidence_max_workers,
+                "reflection_max_workers": args.reflection_max_workers,
             },
             "started_at": started_at.isoformat(),
             "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -568,15 +766,15 @@ def main() -> int:
             "files": {
                 "input_phenopacket": str(phenopacket_path),
                 "input_image": str(copied_image),
-                "agent_log": str(logs_dir / "agent.log"),
                 "runtime_log": str(runtime_log_path),
-                "state": str(node_results_dir / f"{args.patient_id}.json"),
+                "node_status": str(results_dir / "node_status.json"),
                 "public_response": str(public_response_path),
-                "phase_results": str(results_dir / "phase_results.json"),
                 "external_response": str(external_response_path),
                 "relevant_results": str(results_dir / "relevant_results.json"),
                 "final_diagnosis": str(results_dir / "finalDiagnosis.json"),
                 "output_contract": str(results_dir / "output_contract.json"),
+                "prompt_manifest": str(results_dir / "prompt_manifest.json"),
+                "error_summary": str(error_summary_path),
                 "timing_summary": str(results_dir / "timing_summary.json"),
                 "node_results": str(node_results_dir),
                 "per_node_results": str(node_results_dir / str(args.patient_id)),
@@ -602,6 +800,8 @@ def main() -> int:
                 "execution_status": "interrupted",
                 "case_key": case_key,
                 "patient_id": str(args.patient_id),
+                "image_id": image_id,
+                "phenopacket_id": phenopacket_id,
                 "phase_results": str(run_dir / "results" / "phase_results.json"),
                 "node_results": str(run_dir / "node_results" / f"{args.patient_id}.json"),
             },
@@ -612,6 +812,8 @@ def main() -> int:
                 "status": "interrupted",
                 "case_key": case_key,
                 "patient_id": str(args.patient_id),
+                "image_id": image_id,
+                "phenopacket_id": phenopacket_id,
                 "run_dir": str(run_dir),
                 "interrupted_at": datetime.now(timezone.utc).isoformat(),
                 "phase_results": str(run_dir / "results" / "phase_results.json"),
@@ -655,6 +857,8 @@ def main() -> int:
             "status": "failed",
             "case_key": case_key,
             "patient_id": str(args.patient_id),
+            "image_id": image_id,
+            "phenopacket_id": phenopacket_id,
             "error_type": type(exc).__name__,
             "error": str(exc),
             "run_dir": str(run_dir),

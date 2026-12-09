@@ -32,16 +32,23 @@ from agent.tools.evidence_extraction import (
 from agent.tools.evidence_validation import validate_v2_output
 from agent.tools.literature_search import (
     LiteratureProviderUnavailable,
+    NCBI_API_KEY,
+    NCBI_EMAIL,
     build_literature_queries,
     build_europepmc_queries,
     matches_candidate_identity,
+    _ncbi_params,
     search_candidate_literature,
     search_candidate_literature_europe_pmc,
     search_literature_for_candidates,
 )
 from agent.tools.reflection import create_reflection_v2
 from agent.tools.diagnosis import validate_v2_candidate_output
-from agent.tools.finalDiagnosis import _apply_evidence_contract, createFinalDiagnosisV2
+from agent.tools.finalDiagnosis import (
+    _apply_evidence_contract,
+    _select_retained_tentative_items,
+    createFinalDiagnosisV2,
+)
 from agent.nodes import evidenceExtractionNode
 from agent.utils.response_serializer import (
     _add_citations,
@@ -53,6 +60,65 @@ from agent.utils.response_serializer import (
 
 
 class TestEvidenceGroundedFlow(unittest.TestCase):
+    def test_ncbi_request_configuration_is_loaded_without_exposing_secret(self):
+        params = _ncbi_params({"db": "pubmed", "term": "example", "retmode": "json"})
+        self.assertEqual(params.get("tool"), "AI_AgentWithLangGraph")
+        if NCBI_API_KEY:
+            self.assertEqual(params.get("api_key"), NCBI_API_KEY)
+            self.assertGreater(len(NCBI_API_KEY), 0)
+        if NCBI_EMAIL:
+            self.assertEqual(params.get("email"), NCBI_EMAIL)
+
+    def test_pcf_rank_one_is_retained_without_being_promoted(self):
+        candidates = []
+        tentative = []
+        reflection = {}
+        for index in range(5):
+            candidate_id = f"OMIM:{200000 + index}"
+            candidate = self.candidate.model_copy(update={"candidate_id": candidate_id})
+            candidates.append(candidate)
+            tentative.append(DiagnosisFormatV2(
+                candidate_id=candidate_id,
+                disease_name_en=candidate.disease_name,
+                disease_name_ja=candidate.disease_name,
+                OMIM_id=candidate.OMIM_id,
+                rank=index + 1,
+                description_en="Candidate.",
+                description_ja="候補。",
+                literature_status="insufficient",
+            ))
+            reflection[candidate_id] = ReflectionFormatV2(
+                candidate_id=candidate_id,
+                disease_name_en=candidate.disease_name,
+                disease_name_ja=candidate.disease_name,
+                correctness=True,
+                patient_summary_en="Summary.",
+                patient_summary_ja="要約。",
+                diagnosis_analysis_en="Plausible.",
+                diagnosis_analysis_ja="妥当です。",
+                literature_status="insufficient",
+            )
+        pcf = self.candidate.model_copy(update={
+            "candidate_id": "OMIM:299999",
+            "tool_supports": [CandidateSupport(tool="PubCaseFinder", rank=1)],
+        })
+        candidates.append(pcf)
+        tentative.append(DiagnosisFormatV2(
+            candidate_id=pcf.candidate_id,
+            disease_name_en=pcf.disease_name,
+            disease_name_ja=pcf.disease_name,
+            OMIM_id=pcf.OMIM_id,
+            rank=6,
+            description_en="PCF candidate.",
+            description_ja="PCF候補。",
+            literature_status="insufficient",
+        ))
+
+        selected = _select_retained_tentative_items(tentative, reflection, candidates)
+
+        self.assertEqual(len(selected), 5)
+        self.assertIn("OMIM:299999", [item.candidate_id for item in selected])
+
     def test_flow_log_diagram_matches_selected_evidence_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             pipeline = RareDiseaseDiagnosisPipeline.__new__(RareDiseaseDiagnosisPipeline)
@@ -260,12 +326,15 @@ class TestEvidenceGroundedFlow(unittest.TestCase):
         })
         queries = build_literature_queries(candidate)
         self.assertIn('"618505"[All Fields]', queries)
-        self.assertIn('"NEDCFSA"', queries)
+        self.assertTrue(any('"NEDCFSA"[Title/Abstract]' in query for query in queries))
         self.assertIn(
-            '"NEURODEVELOPMENTAL DISORDER WITH COARSE FACIES AND MILD DISTAL SKELETAL ABNORMALITIES"',
+            '"NEURODEVELOPMENTAL DISORDER WITH COARSE FACIES AND MILD DISTAL SKELETAL ABNORMALITIES"[Title/Abstract]',
             queries,
         )
-        self.assertLess(queries.index('"618505"[All Fields]'), queries.index('"STOLERMAN NEURODEVELOPMENTAL SYNDROME"'))
+        self.assertLess(
+            queries.index('"618505"[All Fields]'),
+            next(index for index, query in enumerate(queries) if '"STOLERMAN NEURODEVELOPMENTAL SYNDROME"' in query),
+        )
 
     def test_empty_literature_search_logs_queries_and_no_hit_outcome(self):
         output = io.StringIO()

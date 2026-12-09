@@ -1,7 +1,131 @@
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+import fcntl
+import requests
+from dotenv import load_dotenv
+
 from ..state.state_types import State, webresource
 from typing import List
 from ddgs import DDGS
-from ..llm.llm_wrapper import AzureOpenAIWrapper
+from ..llm.llm_wrapper import AzureOpenAIWrapper, extract_text_content
+from .provider_rate_limiter import request_slot
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(_PROJECT_ROOT / ".env")
+
+
+HPO_WEB_CACHE_DIR = Path(os.getenv("HPO_WEB_CACHE_DIR", "local_artifacts/cache/hpo_web"))
+HPO_WEB_CACHE_ENABLED = os.getenv("HPO_WEB_CACHE_ENABLED", "0").strip().lower() not in {"0", "false", "no", "off"}
+HPO_WEB_MAX_REQUESTS_PER_SECOND = max(
+    0.25, float(os.getenv("HPO_WEB_MAX_REQUESTS_PER_SECOND", "2"))
+)
+HPO_WEB_RETRIES = max(0, int(os.getenv("HPO_WEB_RETRIES", "2")))
+HPO_WEB_RATE_FILE = os.getenv(
+    "HPO_WEB_RATE_LIMIT_FILE", "/tmp/ai_agent_with_langgraph_hpo_web_rate.lock"
+)
+HPO_WEB_EUROPE_PMC_FALLBACK = os.getenv(
+    "HPO_WEB_EUROPE_PMC_FALLBACK", "1"
+).strip().lower() not in {"0", "false", "no", "off"}
+HPO_WEB_FALLBACK_TIMEOUT = max(
+    2.0, float(os.getenv("HPO_WEB_FALLBACK_TIMEOUT_SECONDS", "10"))
+)
+EUROPE_PMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+
+
+def _hpo_cache_path(query: str) -> Path:
+    digest = hashlib.sha256(query.strip().encode("utf-8")).hexdigest()
+    return HPO_WEB_CACHE_DIR / f"{digest}.json"
+
+
+def _read_hpo_cache(query: str):
+    if not HPO_WEB_CACHE_ENABLED:
+        return None
+    path = _hpo_cache_path(query)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, list) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_hpo_cache(query: str, value) -> None:
+    if not HPO_WEB_CACHE_ENABLED:
+        return
+    path = _hpo_cache_path(query)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        return
+
+
+def _wait_for_hpo_web_slot() -> None:
+    interval = 1.0 / HPO_WEB_MAX_REQUESTS_PER_SECOND
+    try:
+        path = Path(HPO_WEB_RATE_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.seek(0)
+            try:
+                last = float(handle.read().strip() or "0")
+            except ValueError:
+                last = 0.0
+            wait = interval - (time.monotonic() - last)
+            if wait > 0:
+                time.sleep(wait)
+            handle.seek(0)
+            handle.truncate()
+            handle.write(str(time.monotonic()))
+            handle.flush()
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        time.sleep(interval)
+
+
+def _europe_pmc_fallback(query: str) -> tuple[List[dict], bool]:
+    """Use Europe PMC when the general web provider is unavailable."""
+    if not HPO_WEB_EUROPE_PMC_FALLBACK or not query.strip():
+        return [], True
+    try:
+        with request_slot("europe_pmc"):
+            response = requests.get(
+                EUROPE_PMC_SEARCH_URL,
+                params={
+                    "query": query,
+                    "format": "json",
+                    "resultType": "core",
+                    "pageSize": 2,
+                },
+                timeout=HPO_WEB_FALLBACK_TIMEOUT,
+            )
+        response.raise_for_status()
+        payload = response.json()
+        results = (payload.get("resultList", {}) or {}).get("result", []) or []
+        converted = []
+        for result in results:
+            title = str(result.get("title") or "").strip()
+            abstract = str(result.get("abstractText") or "").strip()
+            pmid = str(result.get("pmid") or "").strip()
+            if not pmid or not (title or abstract):
+                continue
+            converted.append({
+                "title": title or "Europe PMC result",
+                "href": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                "body": abstract or title,
+            })
+        if converted:
+            print(f"HPO web fallback: Europe PMC returned {len(converted)} result(s)")
+        return converted, True
+    except Exception as exc:
+        print(f"HPO web fallback unavailable: {type(exc).__name__}: {exc}")
+        return [], False
 
 webresearch_prompt_dict = {
    "generate_query_prompt": """You are a medical research assistant specializing in clinical genetics and bioinformatics. Your task is to generate effective DDGS(DuckDuckGo Search) queries to identify potential syndromes or genetic disorders based on a provided list of Human Phenotype Ontology (HPO) terms.
@@ -181,8 +305,7 @@ def summarize_content(state: State, article_text: str) -> str:
         
     prompt = webresearch_prompt_dict["summarize_results_prompt"].format(article_text=article_text)
     summary_msg = llm.generate(prompt)
-    summary = summary_msg.content if hasattr(summary_msg, "content") else str(summary_msg)
-    return summary.strip()
+    return extract_text_content(summary_msg).strip()
 
 def search_hpo_terms(state: State) -> List[webresource]:
     """
@@ -203,15 +326,40 @@ def search_hpo_terms(state: State) -> List[webresource]:
     try:
         with DDGS() as ddgs:
             for query in queries:
-                try:
-                    results = list(ddgs.text(query, max_results=2))
-                except Exception as e:
-                    # DuckDuckGo raises for a normal zero-result response in
-                    # some ddgs versions. Treat that as an empty supplemental
-                    # result; only unexpected failures are worth surfacing.
-                    if "no results found" not in str(e).lower():
-                        print(f"DDGS search failed for query '{query}': {e}")
-                    continue
+                cached = _read_hpo_cache(query)
+                if cached is not None:
+                    results = cached
+                else:
+                    results = []
+                    ddgs_completed = False
+                    for attempt in range(HPO_WEB_RETRIES + 1):
+                        try:
+                            with request_slot("hpo"):
+                                results = list(ddgs.text(query, max_results=2))
+                            ddgs_completed = True
+                            break
+                        except Exception as e:
+                            no_results = "no results found" in str(e).lower()
+                            if attempt >= HPO_WEB_RETRIES:
+                                ddgs_completed = no_results
+                                if not no_results:
+                                    print(
+                                        f"DDGS search failed query={query!r} "
+                                        f"attempt={attempt + 1}: {type(e).__name__}: {e}"
+                                    )
+                            else:
+                                time.sleep(min(8.0, 2 ** attempt))
+
+                    cacheable = ddgs_completed
+                    if not results and state.get("llm"):
+                        fallback_results, fallback_completed = _europe_pmc_fallback(query)
+                        results = fallback_results
+                        cacheable = cacheable and fallback_completed
+                    # Store successful results, including a confirmed empty
+                    # result. Never turn a transport/provider failure into a
+                    # negative cache entry; the next run should retry it.
+                    if cacheable:
+                        _write_hpo_cache(query, results)
 
                 for result in results:
                     url = result.get("href")

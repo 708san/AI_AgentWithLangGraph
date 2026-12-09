@@ -1,7 +1,16 @@
 import copy
 import os
+import re
 
-from .state.state_types import State, ReflectionOutput, ReflectionOutputV2, DiagnosisOutputV2
+from .state.state_types import (
+    State,
+    DiagnosisOutput,
+    DiagnosisFormatV2,
+    DiagnosisOutputV2,
+    ReflectionFormatV2,
+    ReflectionOutput,
+    ReflectionOutputV2,
+)
 from .tools.pcf_api import callingPCF
 from .tools.diagnosis import createDiagnosis
 from .tools.diagnosis import createDiagnosisV2
@@ -10,7 +19,7 @@ from .tools.make_HPOdic import make_hpo_dic
 from .tools.reflection import create_reflection, create_reflection_v2
 from .tools.diseaseSearch import diseaseSearchForDiagnosis
 from .tools.diseaseNormalize import diseaseNormalizeForDiagnosis, normalize_pcf_results, normalize_gestalt_results, normalize_zeroshot_results
-from .tools.candidate_metadata import canonical_omim_id
+from .tools.candidate_metadata import canonical_omim_id, names_compatible
 from .tools.finalDiagnosis import createFinalDiagnosis
 from .tools.gestaltMathcher import call_gestalt_matcher_api
 from .tools.HPOwebReserch import search_hpo_terms
@@ -21,7 +30,9 @@ from .tools.candidate_metadata import enrich_candidates
 from .tools.literature_search import search_literature_for_candidates
 from .tools.evidence_extraction import extract_evidence_for_candidates
 from .tools.evidence_validation import validate_v2_output
+from .tools.candidate_identity_search import search_candidate_identity_information
 from .utils.reasoning import attach_diagnosis_reasoning, attach_reflection_reasoning
+from .utils.language_quality import repair_obvious_language_mixing
 
 from .utils.result_saver import save_result
 from .utils.profiler import profile_node
@@ -29,7 +40,10 @@ from .utils.profiler import profile_node
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
-REFLECTION_MAX_WORKERS = int(os.getenv("REFLECTION_MAX_WORKERS", "6"))
+# Keep the default conservative for Azure OpenAI RPM/TPM quotas.  Batch
+# runners expose this as --reflection-max-workers and set the environment
+# before importing the pipeline.
+REFLECTION_MAX_WORKERS = int(os.getenv("REFLECTION_MAX_WORKERS", "2"))
 
 
 def _empty_reflection_output() -> ReflectionOutput:
@@ -50,8 +64,6 @@ def HPOwebSearchNode(state: State):
     print("HPOwebSearchNode called")
     try:
         webresources = search_hpo_terms(state)
-        
-        # 既存のwebresourcesとマージ（重複排除はsearch_hpo_terms内で実施済み想定）
         state["webresources"] = state.get("webresources", []) + webresources
         return {"webresources": state["webresources"]}
     except Exception as e:
@@ -240,12 +252,6 @@ def createDiagnosisNode(state: State):
     validation = None
     if state.get("evidence_mode") == "v2":
         result, prompt, validation = createDiagnosisV2(state)
-        result = attach_diagnosis_reasoning(
-            result,
-            enrich_candidates(state.get("mergedDiseaseCandidates", []) or []),
-            state.get("sources", []) or [],
-            state.get("evidence", []) or [],
-        )
     else:
         result, prompt = createDiagnosis(state)
     
@@ -266,7 +272,9 @@ def diseaseNormalizeNode(state: State):
     print("diseaseNormalizeNode called")
     tentativeDiagnosis = state.get("tentativeDiagnosis", None)
     if state.get("evidence_mode") == "v2":
-        return {"tentativeDiagnosis": tentativeDiagnosis}
+        if tentativeDiagnosis is not None:
+            return {"tentativeDiagnosis": diseaseNormalizeForDiagnosis(tentativeDiagnosis)}
+        return {"tentativeDiagnosis": None}
     if tentativeDiagnosis is not None:
         normalizedDiagnosis = diseaseNormalizeForDiagnosis(tentativeDiagnosis)
         return {"tentativeDiagnosis": normalizedDiagnosis}
@@ -283,14 +291,12 @@ def diseaseSearchNode(state: State):
 def reflectionNode(state: State):
     print("reflectionNode called")
     if state.get("evidence_mode") == "v2":
-        reflection_result, prompt = create_reflection_v2(state)
-        reflection_result = attach_reflection_reasoning(
-            reflection_result,
-            enrich_candidates(state.get("mergedDiseaseCandidates", []) or []),
-            state.get("sources", []) or [],
-            state.get("evidence", []) or [],
-        )
-        return {"reflection": reflection_result, "prompt": prompt}
+        reflection_result, prompt, input_indices = create_reflection_v2(state)
+        return {
+            "reflection": reflection_result,
+            "reflection_input_indices": input_indices,
+            "prompt": prompt,
+        }
 
     tentativeDiagnosis = state.get("tentativeDiagnosis")
     hpo_dict = state.get("hpoDict")
@@ -347,12 +353,6 @@ def finalDiagnosisNode(state: State):
     if state.get("evidence_mode") == "v2":
         from .tools.finalDiagnosis import createFinalDiagnosisV2
         final_diagnosis, prompt = createFinalDiagnosisV2(state)
-        final_diagnosis = attach_diagnosis_reasoning(
-            final_diagnosis,
-            enrich_candidates(state.get("mergedDiseaseCandidates", []) or []),
-            state.get("sources", []) or [],
-            state.get("evidence", []) or [],
-        )
         return {"finalDiagnosis": final_diagnosis, "prompt": prompt}
     finalDiagnosis, prompt = createFinalDiagnosis(state)
     return {"finalDiagnosis": finalDiagnosis, "prompt": prompt}
@@ -362,8 +362,6 @@ def finalDiagnosisNode(state: State):
 def diseaseNormalizeForFinalNode(state: State):
     print("diseaseNormalizeForFinalNode called")
     finalDiagnosis = state.get("finalDiagnosis", None)
-    if state.get("evidence_mode") == "v2":
-        return {"finalDiagnosis": finalDiagnosis}
     if finalDiagnosis is not None:
         normalizedDiagnosis = diseaseNormalizeForDiagnosis(finalDiagnosis)
         return {"finalDiagnosis": normalizedDiagnosis}
@@ -372,18 +370,22 @@ def diseaseNormalizeForFinalNode(state: State):
 
 @profile_node
 def candidateMetadataNode(state: State):
-    """Convert legacy merged candidates and enrich them for literature search."""
-    # Keep every merged candidate available to the evidence pipeline. The
-    # public differential is capped later, after literature and reflection.
+    """Enrich the canonical v2 candidate records before diagnosis/search."""
     candidates = enrich_candidates(state.get("mergedDiseaseCandidates", []) or [])
     return {"mergedDiseaseCandidates": candidates}
 
 
 @profile_node
 def literatureSearchNode(state: State):
-    """Retrieve PubMed sources for each v2 candidate; never writes legacy memory."""
-    # Search the complete merged differential; final response limits are
-    # applied separately from evidence retrieval.
+    """Retrieve literature for the legacy-ranked differential.
+
+    The old flow searched the diagnoses produced by the first diagnostic
+    synthesis, not every raw tool candidate.  Keep the v2 source/evidence
+    format, but restore that important scope boundary so low-ranked noise does
+    not consume retrieval and reasoning budget.
+    """
+    # The legacy flow searched the complete initial differential.  Top-5 is a
+    # public Final output limit, not a retrieval boundary.
     candidates = enrich_candidates(state.get("mergedDiseaseCandidates", []) or [])
     existing_sources = list(state.get("sources", []) or [])
     is_retry = bool(state.get("reflection"))
@@ -406,28 +408,73 @@ def literatureSearchNode(state: State):
 
 
 @profile_node
+@save_result("candidateIdentitySearchNode")
+def candidateIdentitySearchNode(state: State):
+    """Retrieve MedGen/PubMed/GeneReviews records for Tentative candidates."""
+    sources, diagnostics = search_candidate_identity_information(state)
+    memory = []
+    for source in sources:
+        memory.append({
+            "provider": source.source_name,
+            "source": source.source_name,
+            "source_type": source.source_type,
+            "source_id": source.source_id,
+            "title": source.title,
+            "url": source.url or "",
+            "content": source.raw_content,
+            "raw_content": source.raw_content,
+            # Keep all candidate links for shared records; candidate IDs in
+            # this run use OMIM identifiers where available, as expected by
+            # the 1120 Reflection matcher.
+            "candidate_ids": list(source.candidate_ids or []),
+            "disease_name": source.disease_name or "",
+            "OMIM_id": source.OMIM_id,
+            "retrieval_status": "retrieved",
+            "include_in_llm": bool(source.raw_content.strip()),
+            "search_query": source.search_query or "",
+        })
+    return {
+        "sources": sources,
+        "memory": memory,
+        "retrieval_diagnostics": diagnostics,
+    }
+
+
+@profile_node
 def evidenceExtractionNode(state: State):
-    """Extract structured Evidence and reject claims without source excerpts."""
-    # Extract evidence for every candidate that reached the merged result.
-    candidates = enrich_candidates(state.get("mergedDiseaseCandidates", []) or [])
-    if state.get("flow_iteration", 0) > 0:
-        # The retry search only targets candidates Reflection marked
-        # unresolved. Avoid repeating extraction for candidates already
-        # supported in the first pass; it is an expensive LLM call and cannot
-        # improve their unchanged source set.
-        retry_candidate_ids = {
-            item.candidate_id
-            for item in (getattr(state.get("reflection"), "ans", []) or [])
-            if item.literature_status in {"not_retrieved", "insufficient"}
-        }
-        candidates = [
-            candidate for candidate in candidates
-            if candidate.candidate_id in retry_candidate_ids
-        ]
-        print(
-            "[Evidence] retry extraction candidates="
-            f"{len(candidates)} (unresolved candidates only)"
+    """Postprocess 1120 reasoning into the v2 evidence/output contract."""
+    final_diagnosis = state.get("finalDiagnosis")
+    all_candidates = enrich_candidates(state.get("mergedDiseaseCandidates", []) or [])
+
+    def match_candidate(item):
+        omim = canonical_omim_id(getattr(item, "OMIM_id", None))
+        disease_name = str(
+            getattr(item, "disease_name", "")
+            or getattr(item, "disease_name_en", "")
+            or ""
         )
+        disease_name = re.sub(r"\(?\s*OMIM:\s*\d+\s*\)?", " ", disease_name, flags=re.I)
+        if omim:
+            matched = next(
+                (candidate for candidate in all_candidates if canonical_omim_id(candidate.OMIM_id) == omim),
+                None,
+            )
+            if matched is not None:
+                return matched
+        return next((
+            candidate for candidate in all_candidates
+            if names_compatible(disease_name, candidate.disease_name, candidate.synonyms or [])
+        ), None)
+
+    legacy_final_items = list(getattr(final_diagnosis, "ans", []) or [])
+    selected_ids = {
+        matched.candidate_id
+        for item in legacy_final_items
+        if (matched := match_candidate(item)) is not None
+    }
+    candidates = [
+        candidate for candidate in all_candidates if candidate.candidate_id in selected_ids
+    ]
     extracted = extract_evidence_for_candidates(
         candidates=candidates,
         sources=state.get("sources", []) or [],
@@ -438,7 +485,156 @@ def evidenceExtractionNode(state: State):
     existing = list(state.get("evidence", []) or [])
     evidence_by_id = {item.evidence_id: item for item in existing}
     evidence_by_id.update({item.evidence_id: item for item in extracted})
-    return {"evidence": list(evidence_by_id.values())}
+    evidence = list(evidence_by_id.values())
+    source_by_id = {
+        source.source_id: source
+        for source in (state.get("sources", []) or [])
+    }
+    evidence_by_candidate = {}
+    for item in evidence:
+        source = source_by_id.get(item.source_id)
+        if (
+            item.support == "supports"
+            and source is not None
+            and source.citation_allowed
+            and source.source_type in {"literature", "database"}
+        ):
+            evidence_by_candidate.setdefault(item.candidate_id, []).append(item.evidence_id)
+
+    # Citation IDs are attached only after diagnosis ranking. They therefore
+    # cannot influence Reflection or Final decisions.
+    def output_literature_status(candidate_id):
+        if evidence_by_candidate.get(candidate_id):
+            return "supported"
+        if any(
+            candidate_id in (source.candidate_ids or [])
+            and source.source_type in {"literature", "database"}
+            and bool(source.raw_content.strip())
+            for source in source_by_id.values()
+        ):
+            return "insufficient"
+        return "not_retrieved"
+
+    # Convert only after 1120 Tentative, Reflection and Final reasoning have
+    # completed. This DTO and citation linking are output projection work.
+    final_answers = []
+    for old_item in legacy_final_items:
+        candidate = match_candidate(old_item)
+        if candidate is None:
+            continue
+        description = str(getattr(old_item, "description", "") or "").strip()
+        description = re.sub(r"\[(?:\d+(?:\s*,\s*\d+)*)\]", "", description)
+        final_answers.append(DiagnosisFormatV2(
+            candidate_id=candidate.candidate_id,
+            disease_name_en=candidate.disease_name,
+            disease_name_ja=candidate.disease_name,
+            OMIM_id=canonical_omim_id(candidate.OMIM_id),
+            rank=len(final_answers) + 1,
+            description_en=description or "Final diagnosis selected by the 1120 reasoning route.",
+            description_ja=description or "Final diagnosis selected by the 1120 reasoning route.",
+            evidence_ids=list(dict.fromkeys(evidence_by_candidate.get(candidate.candidate_id, []))),
+            literature_status=output_literature_status(candidate.candidate_id),
+        ))
+    final_v2 = DiagnosisOutputV2(ans=final_answers, evidence=evidence)
+    final_v2.ans = repair_obvious_language_mixing(
+        state.get("llm"), final_v2.ans, (("description_en", "description_ja"),)
+    )
+
+    old_reflection = state.get("reflection")
+    reflection_answers = []
+    tentative_items = list(getattr(state.get("tentativeDiagnosis"), "ans", []) or [])
+    reflection_input_indices = list(state.get("reflection_input_indices", []) or [])
+    for reflection_index, old_item in enumerate(getattr(old_reflection, "ans", []) or []):
+        input_index = (
+            reflection_input_indices[reflection_index]
+            if reflection_index < len(reflection_input_indices)
+            else reflection_index
+        )
+        original_tentative = (
+            tentative_items[input_index]
+            if isinstance(input_index, int) and 0 <= input_index < len(tentative_items)
+            else None
+        )
+        candidate = match_candidate(original_tentative) if original_tentative is not None else None
+        candidate = candidate or match_candidate(old_item)
+        if candidate is None:
+            continue
+        literature_assessment = getattr(old_item, "literature_assessment", "unavailable")
+        literature_status = {
+            "supportive": "supported",
+            "contradictory": "contradictory",
+            "mismatched": "contradictory",
+            "limited": "insufficient",
+            "unavailable": "not_retrieved",
+        }.get(literature_assessment, "not_retrieved")
+        patient_summary = str(getattr(old_item, "PatientSummary", "") or "")
+        diagnosis_analysis = str(getattr(old_item, "DiagnosisAnalysis", "") or "")
+        reflection_answers.append(ReflectionFormatV2(
+            candidate_id=candidate.candidate_id,
+            disease_name_en=candidate.disease_name,
+            disease_name_ja=candidate.disease_name,
+            correctness=bool(getattr(old_item, "Correctness", False)),
+            patient_summary_en=re.sub(r"\[(?:\d+(?:\s*,\s*\d+)*)\]", "", patient_summary),
+            patient_summary_ja=re.sub(r"\[(?:\d+(?:\s*,\s*\d+)*)\]", "", patient_summary),
+            diagnosis_analysis_en=re.sub(r"\[(?:\d+(?:\s*,\s*\d+)*)\]", "", diagnosis_analysis),
+            diagnosis_analysis_ja=re.sub(r"\[(?:\d+(?:\s*,\s*\d+)*)\]", "", diagnosis_analysis),
+            literature_basis_en="",
+            literature_basis_ja="",
+            tool_considerations_en="",
+            tool_considerations_ja="",
+            model_inference_en="",
+            model_inference_ja="",
+            uncertainty_en="",
+            uncertainty_ja="",
+            evidence_ids=list(dict.fromkeys(evidence_by_candidate.get(candidate.candidate_id, []))),
+            literature_status=literature_status,
+            retention_decision=getattr(old_item, "retention_decision", "uncertain"),
+            phenotype_fit=getattr(old_item, "phenotype_fit", "unknown"),
+            contradiction_status=getattr(old_item, "contradiction_status", "unknown"),
+            literature_assessment=literature_assessment,
+            decision_basis=getattr(old_item, "decision_basis", ""),
+        ))
+    reflection_v2 = ReflectionOutputV2(ans=reflection_answers)
+    reflection_v2.ans = repair_obvious_language_mixing(
+        state.get("llm"), reflection_v2.ans,
+        (("patient_summary_en", "patient_summary_ja"),
+         ("diagnosis_analysis_en", "diagnosis_analysis_ja")),
+    )
+
+    # Tentative also crosses into the public v2 contract only after all 1120
+    # reasoning is complete. Its pre-search free-text reference numbers are
+    # not v2 Evidence links, so clear them before the serializer adds valid
+    # citations from the post-Final Evidence ledger.
+    tentative = state.get("tentativeDiagnosis")
+    tentative_answers = []
+    for old_item in getattr(tentative, "ans", []) or []:
+        candidate = match_candidate(old_item)
+        if candidate is None:
+            continue
+        description = str(getattr(old_item, "description", "") or "").strip()
+        description = re.sub(r"\[(?:\d+(?:\s*,\s*\d+)*)\]", "", description)
+        tentative_answers.append(DiagnosisFormatV2(
+            candidate_id=candidate.candidate_id,
+            disease_name_en=candidate.disease_name,
+            disease_name_ja=candidate.disease_name,
+            OMIM_id=canonical_omim_id(candidate.OMIM_id),
+            rank=len(tentative_answers) + 1,
+            description_en=description,
+            description_ja=description,
+            evidence_ids=list(dict.fromkeys(evidence_by_candidate.get(candidate.candidate_id, []))),
+            literature_status=output_literature_status(candidate.candidate_id),
+        ))
+    tentative_v2 = DiagnosisOutputV2(ans=tentative_answers, evidence=evidence)
+    tentative_v2.ans = repair_obvious_language_mixing(
+        state.get("llm"), tentative_v2.ans,
+        (("description_en", "description_ja"),),
+    )
+    return {
+        "evidence": evidence,
+        "tentativeDiagnosis": tentative_v2,
+        "finalDiagnosis": final_v2,
+        "reflection": reflection_v2,
+    }
 
 
 @profile_node
