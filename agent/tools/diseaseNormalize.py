@@ -358,7 +358,7 @@ def disease_normalize_many(
         results.append((raw_id, canonical_label, float(distance)))
     return results
 
-def diseaseNormalizeForDiagnosis(Diagnosis):
+def diseaseNormalizeForDiagnosis(Diagnosis, *, deduplicate_omim: bool = False):
     """
     tentativeDiagnosis: DiagnosisOutput
     病名に互換性のあるOMIM IDと正規化病名を付与する。
@@ -402,5 +402,25 @@ def diseaseNormalizeForDiagnosis(Diagnosis):
                 f"Retained {diag.disease_name} without an OMIM ID: "
                 f"no compatible local name match (embedding similarity={sim:.2f})"
             )
+    if deduplicate_omim:
+        # Tentative can occasionally emit the same canonical disease more
+        # than once. Reflection evaluates each row independently, which can
+        # produce conflicting judgments for one disease and duplicate rows in
+        # Final's candidate comparison. Keep its highest-listed occurrence.
+        unique_ans = []
+        seen_omim_ids = set()
+        for diag in filtered_ans:
+            canonical_id = canonical_omim_id(getattr(diag, "OMIM_id", None))
+            if canonical_id and canonical_id in seen_omim_ids:
+                continue
+            if canonical_id:
+                seen_omim_ids.add(canonical_id)
+            unique_ans.append(diag)
+
+        # Compact the displayed ranks after removing duplicate identities.
+        for rank, diag in enumerate(unique_ans, start=1):
+            diag.rank = rank
+        filtered_ans = unique_ans
+
     Diagnosis.ans = filtered_ans
     return Diagnosis

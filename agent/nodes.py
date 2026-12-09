@@ -273,7 +273,12 @@ def diseaseNormalizeNode(state: State):
     tentativeDiagnosis = state.get("tentativeDiagnosis", None)
     if state.get("evidence_mode") == "v2":
         if tentativeDiagnosis is not None:
-            return {"tentativeDiagnosis": diseaseNormalizeForDiagnosis(tentativeDiagnosis)}
+            return {
+                "tentativeDiagnosis": diseaseNormalizeForDiagnosis(
+                    tentativeDiagnosis,
+                    deduplicate_omim=True,
+                )
+            }
         return {"tentativeDiagnosis": None}
     if tentativeDiagnosis is not None:
         normalizedDiagnosis = diseaseNormalizeForDiagnosis(tentativeDiagnosis)
